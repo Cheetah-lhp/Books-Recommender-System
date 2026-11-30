@@ -14,13 +14,27 @@ from pyspark.sql.functions import udf, col, explode, regexp_replace, trim, conca
 
 load_dotenv()
 
-DIR = Path(__file__).parent.parent / 'data'
+DIR = Path(__file__).parent.parent / 'data' / 'raw_data'
 LOG_DIR = Path(__file__).parent / 'logs'
 LOG_DIR.mkdir(exist_ok=True, parents=True)
 DB_HOST = os.getenv('DB_HOST')
 DB_URL = os.getenv('DB_URL')
 DB_USER = os.getenv('DB_USER')
 DB_PASSWORD = os.getenv('DB_PASSWORD')
+DB_PORT = int(os.getenv('DB_PORT', '3306'))
+DB_SSL_MODE = os.getenv('DB_SSL_MODE', '').strip().upper()
+DB_SSL_CA = os.getenv('DB_SSL_CA', '').strip()
+
+def _mysql_ssl_args():
+    # Tham so ssl cho pymysql (None neu khong bat SSL)
+    if DB_SSL_MODE in ('', 'DISABLED', 'DISABLE', 'OFF'):
+        return None
+    if DB_SSL_CA:
+        return {'ca': DB_SSL_CA, 'check_hostname': DB_SSL_MODE == 'VERIFY_IDENTITY'}
+    return {}
+
+# JDBC: REQUIRED = ma hoa, khong verify (mac dinh cho Aiven)
+JDBC_SSL_MODE = DB_SSL_MODE if DB_SSL_MODE in ('REQUIRED', 'VERIFY_CA', 'VERIFY_IDENTITY') else 'DISABLED'
 
 logging.basicConfig(
     level = logging.INFO, 
@@ -46,7 +60,8 @@ spark = SparkSession.builder \
     .config("spark.jars.packages", "mysql:mysql-connector-java:8.0.33") \
     .getOrCreate()
 
-connection = pymysql.connect(host=DB_HOST, user=DB_USER, password=DB_PASSWORD)
+_pymysql_extra = {'ssl': _mysql_ssl_args()} if _mysql_ssl_args() is not None else {}
+connection = pymysql.connect(host=DB_HOST, port=DB_PORT, user=DB_USER, password=DB_PASSWORD, **_pymysql_extra)
 try:
     with connection.cursor() as cursor:
         sql = 'CREATE DATABASE IF NOT EXISTS goodreads CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
@@ -62,7 +77,7 @@ def save_to_mysql(df, table_name):
     logging.info(f"Đang ghi bảng: {table_name}")
     df.coalesce(4).write \
         .format("jdbc") \
-        .option("url", f"{DB_URL}?rewriteBatchedStatements=true") \
+        .option("url", f"{DB_URL}?rewriteBatchedStatements=true&sslMode={JDBC_SSL_MODE}") \
         .option("dbtable", table_name) \
         .option("user", DB_USER) \
         .option("password", DB_PASSWORD) \

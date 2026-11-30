@@ -34,11 +34,11 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
 SOURCE_DIRS = {
-    "samples": ROOT / "samples_data",
-    "full": ROOT / "full_data_clean" if (ROOT / "full_data_clean").exists() else ROOT / "full_data",
+    "samples": ROOT / "data" / "samples_data",
+    "full": ROOT / "data" / "full_data" if (ROOT / "data" / "full_data").exists() else ROOT / "full_data",
 }
 
-DEFAULT_STATE_FILE = ROOT / "checkpoints" / "cloud_load_state.json"
+DEFAULT_STATE_FILE = ROOT / "data" / "checkpoints" / "cloud_load_state.json"
 
 # Khoa chinh cho tung bang. None = khong co khoa (bang co dong trung hoan toan).
 TABLE_KEYS = {
@@ -570,7 +570,7 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Nap parquet vao MySQL cloud (khong xoa nguon).")
     parser.add_argument("--source", choices=["samples", "full", "all"], default="all")
-    parser.add_argument("--full-dir", default="", help="Thu muc thay the cho full_data (vd: full_data_clean)")
+    parser.add_argument("--full-dir", default="", help="Thu muc thay the cho full_data (vd: data/full_data)")
     parser.add_argument("--full-prefix", default="", help="Tien to ten bang cho source=full (mac dinh khong tien to)")
     parser.add_argument("--tables", default="", help="Danh sach bang, cach nhau bang dau phay (vd: books,interactions)")
     parser.add_argument("--dry-run", action="store_true", help="Chi in so dong va dung luong, khong ket noi MySQL")

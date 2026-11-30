@@ -22,11 +22,16 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def _assets_dir(root: Path) -> Path:
+    preferred = root / "model" / "demo_assets"
+    return preferred if preferred.exists() else (root / "demo_assets")
+
+
 def package_bundle(root: Path) -> dict:
     """Maintainer command: snapshot only serving tables, excluding training files."""
     source = root / "artifacts" / RUN_ID / "serving"
     model = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
-    destination = root / "demo_assets"
+    destination = _assets_dir(root)
     destination.mkdir(exist_ok=True)
     files = [source / "manifest.json"]
     for table in ("items", "aliases", "als_items"):
@@ -60,7 +65,7 @@ def package_bundle(root: Path) -> dict:
 
 
 def prepare_bundle(root: Path) -> Path:
-    assets = root / "demo_assets"
+    assets = _assets_dir(root)
     manifest = json.loads((assets / "manifest.json").read_text(encoding="utf-8"))
     if manifest["run_id"] != RUN_ID or manifest["archive"] != ARCHIVE_NAME:
         raise ValueError("Unexpected bundled run")

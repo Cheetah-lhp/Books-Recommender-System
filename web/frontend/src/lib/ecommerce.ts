@@ -1,10 +1,16 @@
+import {
+  computeDeterministicBasePrice,
+  getFormatPrice as resolveBookFormatPrice,
+  normalizeBook,
+} from "@/features/books/api";
+import type { Book, BookFormatName } from "@/features/books/types";
 import { authFetch } from "@/lib/auth-api";
-import { type Book } from "@/lib/data";
 
 export type CartItem = {
   id: string;
   book_id: string;
   quantity: number;
+  format?: BookFormatName | string | undefined;
   book?: Book | undefined;
 };
 
@@ -19,15 +25,18 @@ export type OrderItem = {
   id: string;
   order_id: string;
   book_id: string;
+  format?: string | undefined;
   quantity: number;
   price_at_purchase: number;
   book?: Book | undefined;
 };
 
+export type OrderStatus = "pending" | "processing" | "shipped" | "delivered" | "cancelled";
+
 export type Order = {
   id: string;
   user_id: string;
-  status: "pending" | "processing" | "shipped" | "delivered" | "cancelled";
+  status: OrderStatus;
   total_amount: number;
   shipping_address: string;
   created_at: string;
@@ -46,32 +55,108 @@ function ordersKey(userId: string) {
   return `${LOCAL_ORDERS_KEY}:${userId}`;
 }
 
-export async function fetchBooksBatch(bookIds: (string | number)[]): Promise<Record<string, Book>> {
-  const numericIds = bookIds.map((id) => Number(id)).filter((n) => !isNaN(n) && n > 0);
-  if (numericIds.length === 0) return {};
-  try {
-    const res = await fetch("/api/books/batch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ids: numericIds }),
-    });
-    if (!res.ok) return {};
-    const books: Book[] = await res.json();
-    const map: Record<string, Book> = {};
-    for (const b of books) {
-      const price = b.price && b.price > 0 ? b.price : Number((((Number(b.id) * 37) % 30) + 9.99).toFixed(2));
-      map[String(b.id)] = { ...b, id: String(b.id), price };
-    }
-    return map;
-  } catch {
-    return {};
+export function getDeterministicBasePrice(book: Pick<Book, "id" | "price">): number {
+  return computeDeterministicBasePrice(book.id, book.price);
+}
+
+export function getFormatPrice(book: Book | undefined, format?: string | null): number {
+  return resolveBookFormatPrice(book, format);
+}
+
+export function getCartItemUnitPrice(item: CartItem): number {
+  return resolveBookFormatPrice(item.book, item.format ?? "paperback");
+}
+
+function normalizeOrderStatus(status: unknown): OrderStatus {
+  const s = String(status ?? "pending").toLowerCase();
+  if (
+    s === "pending" ||
+    s === "processing" ||
+    s === "shipped" ||
+    s === "delivered" ||
+    s === "cancelled"
+  ) {
+    return s;
   }
+  return "pending";
+}
+
+function normalizeServerOrder(raw: Record<string, unknown>, fallbackUserId: string): Order {
+  const orderId = String(raw["id"] ?? "");
+  const rawItems = Array.isArray(raw["items"]) ? raw["items"] : [];
+  const items: OrderItem[] = rawItems
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+    .map((entry, idx) => {
+      const bookRaw = entry["book"];
+      return {
+        id: String(entry["id"] ?? `${orderId}-item-${idx}`),
+        order_id: String(entry["order_id"] ?? orderId),
+        book_id: String(entry["book_id"] ?? ""),
+        format: entry["format"] != null ? String(entry["format"]) : "paperback",
+        quantity: Math.max(1, Number(entry["quantity"] ?? 1)),
+        price_at_purchase: Number(entry["price_at_purchase"] ?? 14.99),
+        book:
+          bookRaw && typeof bookRaw === "object"
+            ? normalizeBook(bookRaw as Record<string, unknown>)
+            : undefined,
+      };
+    });
+
+  return {
+    id: orderId,
+    user_id: String(raw["user_id"] ?? fallbackUserId),
+    status: normalizeOrderStatus(raw["status"]),
+    total_amount: Number(raw["total_amount"] ?? 0),
+    shipping_address: String(raw["shipping_address"] ?? ""),
+    created_at: String(raw["created_at"] ?? new Date().toISOString()),
+    updated_at: String(raw["updated_at"] ?? raw["created_at"] ?? new Date().toISOString()),
+    items,
+  };
+}
+
+export async function fetchBooksBatch(bookIds: (string | number)[]): Promise<Record<string, Book>> {
+  const numericIds = Array.from(
+    new Set(
+      bookIds
+        .map((id) => String(id).trim())
+        .filter((s) => s.length > 0)
+        .map((s) => Number(s))
+        .filter((n) => Number.isInteger(n) && n >= 0),
+    ),
+  );
+  if (numericIds.length === 0) return {};
+
+  const map: Record<string, Book> = {};
+  for (let i = 0; i < numericIds.length; i += 100) {
+    const chunk = numericIds.slice(i, i + 100);
+    try {
+      const res = await fetch("/api/books/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: chunk }),
+      });
+      if (!res.ok) continue;
+      const rows = (await res.json()) as Record<string, unknown>[];
+      if (!Array.isArray(rows)) continue;
+      for (const raw of rows) {
+        if (raw && typeof raw === "object") {
+          const normalized = normalizeBook(raw);
+          if (normalized.id.length > 0) {
+            map[normalized.id] = normalized;
+          }
+        }
+      }
+    } catch {
+      /* ignore failed chunk */
+    }
+  }
+  return map;
 }
 
 export function getLocalCart(userId: string | null = null): CartItem[] {
   try {
     const data = localStorage.getItem(cartKey(userId));
-    return data ? JSON.parse(data) : [];
+    return data ? (JSON.parse(data) as CartItem[]) : [];
   } catch {
     return [];
   }
@@ -90,14 +175,37 @@ export async function fetchUserCart(userId: string | null): Promise<CartItem[]> 
   const rawItems = getLocalCart(userId);
   if (rawItems.length === 0) return [];
   const booksMap = await fetchBooksBatch(rawItems.map((i) => i.book_id));
-  return rawItems.map((item) => ({ ...item, book: booksMap[String(item.book_id)] }));
+  return rawItems.map((item) => ({
+    ...item,
+    format: item.format ?? "paperback",
+    book: booksMap[String(item.book_id)],
+  }));
 }
 
-export async function addToCart(userId: string | null, bookId: string, quantity = 1): Promise<void> {
+export async function addToCart(
+  userId: string | null,
+  bookId: string,
+  quantity = 1,
+  format: BookFormatName | string = "paperback",
+): Promise<void> {
+  const normalizedFormat = (format || "paperback").toLowerCase();
   const items = getLocalCart(userId);
-  const idx = items.findIndex((i) => String(i.book_id) === String(bookId));
-  if (idx >= 0 && items[idx]) items[idx]!.quantity += quantity;
-  else items.push({ id: `local-${Date.now()}-${Math.random()}`, book_id: bookId, quantity });
+  const idx = items.findIndex(
+    (i) =>
+      String(i.book_id) === String(bookId) &&
+      (i.format ?? "paperback").toLowerCase() === normalizedFormat,
+  );
+  if (idx >= 0 && items[idx]) {
+    items[idx]!.quantity += quantity;
+    items[idx]!.format = normalizedFormat;
+  } else {
+    items.push({
+      id: `local-${Date.now()}-${Math.random()}`,
+      book_id: String(bookId),
+      quantity,
+      format: normalizedFormat,
+    });
+  }
   saveLocalCart(items, userId);
 }
 
@@ -106,21 +214,43 @@ export async function updateCartQuantity(
   cartItemId: string,
   bookId: string,
   quantity: number,
+  format?: string,
 ): Promise<void> {
-  if (quantity <= 0) return removeFromCart(userId, cartItemId, bookId);
+  if (quantity <= 0) return removeFromCart(userId, cartItemId, bookId, format);
   const items = getLocalCart(userId);
-  const item = items.find((i) => i.id === cartItemId || String(i.book_id) === String(bookId));
+  const normalizedFormat = format?.toLowerCase();
+  const item =
+    items.find((i) => i.id === cartItemId) ??
+    items.find(
+      (i) =>
+        String(i.book_id) === String(bookId) &&
+        (!normalizedFormat || (i.format ?? "paperback").toLowerCase() === normalizedFormat),
+    );
   if (item) {
     item.quantity = quantity;
     saveLocalCart(items, userId);
   }
 }
 
-export async function removeFromCart(userId: string | null, cartItemId: string, bookId: string): Promise<void> {
-  saveLocalCart(
-    getLocalCart(userId).filter((i) => i.id !== cartItemId && String(i.book_id) !== String(bookId)),
-    userId,
-  );
+export async function removeFromCart(
+  userId: string | null,
+  cartItemId: string,
+  bookId: string,
+  format?: string,
+): Promise<void> {
+  const items = getLocalCart(userId);
+  const hasIdMatch = items.some((i) => i.id === cartItemId);
+  const normalizedFormat = format?.toLowerCase();
+  const next = hasIdMatch
+    ? items.filter((i) => i.id !== cartItemId)
+    : items.filter(
+        (i) =>
+          !(
+            String(i.book_id) === String(bookId) &&
+            (!normalizedFormat || (i.format ?? "paperback").toLowerCase() === normalizedFormat)
+          ),
+      );
+  saveLocalCart(next, userId);
 }
 
 export async function clearCart(userId: string | null): Promise<void> {
@@ -130,7 +260,7 @@ export async function clearCart(userId: string | null): Promise<void> {
 export function getLocalWishlist(): string[] {
   try {
     const data = localStorage.getItem(LOCAL_WISHLIST_KEY);
-    return data ? JSON.parse(data) : [];
+    return data ? (JSON.parse(data) as string[]) : [];
   } catch {
     return [];
   }
@@ -197,6 +327,17 @@ export async function toggleWishlist(userId: string | null, bookId: string): Pro
   return true;
 }
 
+function saveOrderLocally(userId: string, order: Order) {
+  try {
+    const existing = JSON.parse(localStorage.getItem(ordersKey(userId)) || "[]") as Order[];
+    const deduped = existing.filter((o) => o.id !== order.id);
+    deduped.unshift(order);
+    localStorage.setItem(ordersKey(userId), JSON.stringify(deduped));
+  } catch {
+    /* ignore */
+  }
+}
+
 export async function createOrder({
   userId,
   items,
@@ -208,40 +349,109 @@ export async function createOrder({
   shippingAddress: string;
   totalAmount: number;
 }): Promise<Order> {
-  const order: Order = {
-    id: `ord-${Date.now()}`,
+  const payloadItems = items.map((item) => ({
+    book_id: String(item.book_id),
+    format: (item.format ?? "paperback").toLowerCase(),
+    quantity: item.quantity,
+    price_at_purchase: getCartItemUnitPrice(item),
+  }));
+
+  try {
+    const res = await authFetch("/api/users/me/orders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        shipping_address: shippingAddress,
+        items: payloadItems,
+      }),
+    });
+    if (res.ok) {
+      const raw = (await res.json()) as Record<string, unknown>;
+      const serverOrder = normalizeServerOrder(raw, userId);
+      const bookLookup = new Map(items.map((it) => [String(it.book_id), it.book]));
+      if (serverOrder.items) {
+        serverOrder.items = serverOrder.items.map((oi) => ({
+          ...oi,
+          book: oi.book ?? bookLookup.get(String(oi.book_id)),
+        }));
+      }
+      await clearCart(userId);
+      return serverOrder;
+    }
+  } catch {
+    /* fallback to localStorage when offline or endpoint unavailable */
+  }
+
+  const nowTs = Date.now();
+  const nowIso = new Date(nowTs).toISOString();
+  const orderId = `ord-${nowTs}`;
+  const localOrder: Order = {
+    id: orderId,
     user_id: userId,
     status: "pending",
     total_amount: totalAmount,
     shipping_address: shippingAddress,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
+    created_at: nowIso,
+    updated_at: nowIso,
     items: items.map((item, i) => ({
-      id: `oi-${Date.now()}-${i}`,
-      order_id: `ord-${Date.now()}`,
+      id: `oi-${nowTs}-${i}`,
+      order_id: orderId,
       book_id: String(item.book_id),
+      format: (item.format ?? "paperback").toLowerCase(),
       quantity: item.quantity,
-      price_at_purchase: item.book?.price ?? 14.99,
+      price_at_purchase: getCartItemUnitPrice(item),
       book: item.book,
     })),
   };
-  try {
-    const existing = JSON.parse(localStorage.getItem(ordersKey(userId)) || "[]") as Order[];
-    existing.unshift(order);
-    localStorage.setItem(ordersKey(userId), JSON.stringify(existing));
-  } catch {
-    /* ignore */
-  }
+  saveOrderLocally(userId, localOrder);
   await clearCart(userId);
-  return order;
+  return localOrder;
 }
 
 export async function fetchUserOrders(userId: string): Promise<Order[]> {
+  let localOrders: Order[] = [];
   try {
-    return JSON.parse(localStorage.getItem(ordersKey(userId)) || "[]") as Order[];
+    localOrders = JSON.parse(localStorage.getItem(ordersKey(userId)) || "[]") as Order[];
   } catch {
-    return [];
+    localOrders = [];
   }
+
+  let orders: Order[] = localOrders;
+  try {
+    const res = await authFetch("/api/users/me/orders");
+    if (res.ok) {
+      const rows = (await res.json()) as Record<string, unknown>[];
+      if (Array.isArray(rows)) {
+        const serverOrders = rows.map((row) => normalizeServerOrder(row, userId));
+        const serverIds = new Set(serverOrders.map((o) => o.id));
+        const offlineOnly = localOrders.filter((o) => !serverIds.has(o.id));
+        orders = [...serverOrders, ...offlineOnly];
+      }
+    }
+  } catch {
+    /* keep localOrders fallback */
+  }
+
+  const missingBookIds: string[] = [];
+  for (const order of orders) {
+    for (const item of order.items ?? []) {
+      if (!item.book && item.book_id) {
+        missingBookIds.push(String(item.book_id));
+      }
+    }
+  }
+  if (missingBookIds.length > 0) {
+    const booksMap = await fetchBooksBatch(missingBookIds);
+    orders = orders.map((order) => ({
+      ...order,
+      items: (order.items ?? []).map((item) => ({
+        ...item,
+        book: item.book ?? booksMap[String(item.book_id)],
+      })),
+    }));
+  }
+
+  return orders;
 }
 
 export function formatPrice(amount: number): string {

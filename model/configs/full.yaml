@@ -1,21 +1,21 @@
-mode: sample
+mode: full
 seed: 42
 
 paths:
-  raw: data
-  processed: data/processed/sample
+  raw: data/raw_data
+  processed: data/processed/full
   artifacts: artifacts
-  checkpoints: checkpoints/sample
+  checkpoints: data/checkpoints/full
 
 spark:
-  app_name: BooksRecommenderSample
+  app_name: BooksRecommenderFull
   master: local[*]
-  driver_memory: 4g
-  shuffle_partitions: 16
+  driver_memory: 8g
+  shuffle_partitions: 200
 
 data:
   source: raw_goodreads
-  sample_users: 10000
+  sample_users: null
   min_user_positives: 5
   split_strategy: per_user
   generic_shelves: [to-read, read, owned, books-i-own, currently-reading]
@@ -29,12 +29,8 @@ signals:
   excluded_ratings: [1, 2]
 
 models:
-  popularity:
-    top_n: 500
-  item_item:
-    max_history: 100
-    min_cooccurrence: 5
-    top_n: 100
+  popularity: {top_n: 500}
+  item_item: {max_history: 100, min_cooccurrence: 5, top_n: 100}
   als:
     rank: 64
     max_iter: 15
@@ -52,13 +48,7 @@ models:
     max_history: 50
     candidates_per_tag: 500
     candidates: 300
-    weights:
-      title: 2.0
-      description: 1.0
-      genres: 3.0
-      authors: 2.0
-      shelves: 1.5
-      language_decade: 0.5
+    weights: {title: 2.0, description: 1.0, genres: 3.0, authors: 2.0, shelves: 1.5, language_decade: 0.5}
   hybrid:
     als_weight: 0.70
     content_weight: 0.25
@@ -67,6 +57,4 @@ models:
     cold_popularity_weight: 0.10
     popularity_candidates: 100
 
-evaluation:
-  ks: [5, 10, 20]
-  split: test
+evaluation: {ks: [5, 10, 20], split: test}

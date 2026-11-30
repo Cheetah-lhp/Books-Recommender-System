@@ -31,7 +31,7 @@ import orjson
 sys.path.insert(0, str(Path(__file__).parent))
 from book_enrichment import clean_isbn, is_valid_isbn10, is_valid_isbn13, isbn10_to_13, isbn13_to_10, isbn13_key  # noqa: E402
 
-DATA_DIR = Path(__file__).parent.parent / 'data'
+DATA_DIR = Path(__file__).parent.parent / 'data' / 'raw_data'
 DEFAULT_DUMP = DATA_DIR / 'ol_dump_latest.txt.gz'
 DEFAULT_OUT = DATA_DIR / 'ol_isbn_lookup'
 GOODREADS_BOOKS = DATA_DIR / 'goodreads_books.json'

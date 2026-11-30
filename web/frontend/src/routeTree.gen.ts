@@ -25,8 +25,8 @@ import { Route as SignupRouteImport } from './routes/signup'
 import { Route as TopRatedRouteImport } from './routes/top-rated'
 import { Route as WishlistRouteImport } from './routes/wishlist'
 import { Route as ApiRecommendationsRouteImport } from './routes/api/recommendations'
-import { Route as BookBookIdRouteImport } from './routes/book.$bookId'
 import { Route as AuthorAuthorNameRouteImport } from './routes/author.$authorName'
+import { Route as BookBookIdRouteImport } from './routes/book.$bookId'
 import { Route as CategorySlugRouteImport } from './routes/category.$slug'
 import { Route as DiscoverIndexRouteImport } from './routes/discover.index'
 import { Route as DiscoverCategoriesRouteImport } from './routes/discover.categories'
@@ -111,6 +111,11 @@ const ApiRecommendationsRoute = ApiRecommendationsRouteImport.update({
   path: '/api/recommendations',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AuthorAuthorNameRoute = AuthorAuthorNameRouteImport.update({
+  id: '/author/$authorName',
+  path: '/author/$authorName',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const BookBookIdRoute = BookBookIdRouteImport.update({
   id: '/book/$bookId',
   path: '/book/$bookId',
@@ -119,11 +124,6 @@ const BookBookIdRoute = BookBookIdRouteImport.update({
 const CategorySlugRoute = CategorySlugRouteImport.update({
   id: '/category/$slug',
   path: '/category/$slug',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AuthorAuthorNameRoute = AuthorAuthorNameRouteImport.update({
-  id: '/author/$authorName',
-  path: '/author/$authorName',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DiscoverIndexRoute = DiscoverIndexRouteImport.update({
@@ -154,9 +154,9 @@ export interface FileRoutesByFullPath {
   '/top-rated': typeof TopRatedRoute
   '/wishlist': typeof WishlistRoute
   '/api/recommendations': typeof ApiRecommendationsRoute
+  '/author/$authorName': typeof AuthorAuthorNameRoute
   '/book/$bookId': typeof BookBookIdRoute
   '/category/$slug': typeof CategorySlugRoute
-  '/author/$authorName': typeof AuthorAuthorNameRoute
   '/discover/categories': typeof DiscoverCategoriesRoute
   '/discover/': typeof DiscoverIndexRoute
 }
@@ -177,9 +177,9 @@ export interface FileRoutesByTo {
   '/top-rated': typeof TopRatedRoute
   '/wishlist': typeof WishlistRoute
   '/api/recommendations': typeof ApiRecommendationsRoute
+  '/author/$authorName': typeof AuthorAuthorNameRoute
   '/book/$bookId': typeof BookBookIdRoute
   '/category/$slug': typeof CategorySlugRoute
-  '/author/$authorName': typeof AuthorAuthorNameRoute
   '/discover/categories': typeof DiscoverCategoriesRoute
   '/discover': typeof DiscoverIndexRoute
 }
@@ -201,9 +201,9 @@ export interface FileRoutesById {
   '/top-rated': typeof TopRatedRoute
   '/wishlist': typeof WishlistRoute
   '/api/recommendations': typeof ApiRecommendationsRoute
+  '/author/$authorName': typeof AuthorAuthorNameRoute
   '/book/$bookId': typeof BookBookIdRoute
   '/category/$slug': typeof CategorySlugRoute
-  '/author/$authorName': typeof AuthorAuthorNameRoute
   '/discover/categories': typeof DiscoverCategoriesRoute
   '/discover/': typeof DiscoverIndexRoute
 }
@@ -226,9 +226,9 @@ export interface FileRouteTypes {
     | '/top-rated'
     | '/wishlist'
     | '/api/recommendations'
+    | '/author/$authorName'
     | '/book/$bookId'
     | '/category/$slug'
-  | '/author/$authorName'
     | '/discover/categories'
     | '/discover/'
   fileRoutesByTo: FileRoutesByTo
@@ -249,9 +249,9 @@ export interface FileRouteTypes {
     | '/top-rated'
     | '/wishlist'
     | '/api/recommendations'
+    | '/author/$authorName'
     | '/book/$bookId'
     | '/category/$slug'
-  | '/author/$authorName'
     | '/discover/categories'
     | '/discover'
   id:
@@ -272,9 +272,9 @@ export interface FileRouteTypes {
     | '/top-rated'
     | '/wishlist'
     | '/api/recommendations'
+    | '/author/$authorName'
     | '/book/$bookId'
     | '/category/$slug'
-  | '/author/$authorName'
     | '/discover/categories'
     | '/discover/'
   fileRoutesById: FileRoutesById
@@ -296,9 +296,9 @@ export interface RootRouteChildren {
   TopRatedRoute: typeof TopRatedRoute
   WishlistRoute: typeof WishlistRoute
   ApiRecommendationsRoute: typeof ApiRecommendationsRoute
+  AuthorAuthorNameRoute: typeof AuthorAuthorNameRoute
   BookBookIdRoute: typeof BookBookIdRoute
   CategorySlugRoute: typeof CategorySlugRoute
-  AuthorAuthorNameRoute: typeof AuthorAuthorNameRoute
   DiscoverCategoriesRoute: typeof DiscoverCategoriesRoute
   DiscoverIndexRoute: typeof DiscoverIndexRoute
 }
@@ -417,18 +417,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiRecommendationsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/book/$bookId': {
-      id: '/book/$bookId'
-      path: '/book/$bookId'
-      fullPath: '/book/$bookId'
-      preLoaderRoute: typeof BookBookIdRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/author/$authorName': {
       id: '/author/$authorName'
       path: '/author/$authorName'
       fullPath: '/author/$authorName'
       preLoaderRoute: typeof AuthorAuthorNameRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/book/$bookId': {
+      id: '/book/$bookId'
+      path: '/book/$bookId'
+      fullPath: '/book/$bookId'
+      preLoaderRoute: typeof BookBookIdRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/category/$slug': {
@@ -472,9 +472,9 @@ const rootRouteChildren: RootRouteChildren = {
   TopRatedRoute: TopRatedRoute,
   WishlistRoute: WishlistRoute,
   ApiRecommendationsRoute: ApiRecommendationsRoute,
+  AuthorAuthorNameRoute: AuthorAuthorNameRoute,
   BookBookIdRoute: BookBookIdRoute,
   CategorySlugRoute: CategorySlugRoute,
-  AuthorAuthorNameRoute: AuthorAuthorNameRoute,
   DiscoverCategoriesRoute: DiscoverCategoriesRoute,
   DiscoverIndexRoute: DiscoverIndexRoute,
 }

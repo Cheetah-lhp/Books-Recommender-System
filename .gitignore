@@ -1,7 +1,6 @@
-data/
 logs/
 artifacts/
-checkpoints/
+data/checkpoints/
 .venv/
 .vscode/
 .env
@@ -16,5 +15,6 @@ web/.windows-host-proxy.pid
 AGENTS.md
 process/build_ol_lookup.log
 Analysis.ipynb
-full_data/
 .cursor/
+data/raw_data/
+data/data_v1/

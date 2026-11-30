@@ -42,7 +42,7 @@ services:
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:
-      - ./samples_data:/app/samples_data:ro
+      - ./data/samples_data:/app/samples_data:ro
       - backend_sqlite:/app/data
       - ./certs:/app/certs:ro
     depends_on:
@@ -68,7 +68,7 @@ services:
     ports:
       - "${RECOMMENDER_PORT:-8001}:8001"
     volumes:
-      - ./demo_assets:/app/demo_assets:ro
+      - ./model/demo_assets:/app/demo_assets:ro
       - recommender_artifacts:/app/artifacts
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
@@ -130,10 +130,10 @@ services:
     profiles:
       - modeling
     entrypoint: ["books-recommender"]
-    command: ["run-all", "--config", "configs/demo.yaml"]
+    command: ["run-all", "--config", "model/configs/demo.yaml"]
     volumes:
-      - ./configs:/app/configs:ro
-      - ./samples_data:/app/samples_data:ro
+      - ./model/configs:/app/model/configs:ro
+      - ./data/samples_data:/app/samples_data:ro
       - ./data:/app/data
       - recommender_artifacts:/app/artifacts
 

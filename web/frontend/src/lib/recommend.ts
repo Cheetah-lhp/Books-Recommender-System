@@ -1,14 +1,182 @@
+import { useEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 
+import { normalizeBook } from "@/features/books/api";
+import { amazonRecsQuery, popularAuthorsQuery } from "@/features/books/queries";
+import type {
+  Book,
+  BrowsingHistoryResponse,
+  FollowedAuthor,
+} from "@/features/books/types";
 import { authFetch } from "@/lib/auth-api";
-import type { Book } from "@/lib/data";
 import { EMPTY_PROFILE, type RecommendationProfile } from "@/lib/preferences";
 import { getForYou, getWhyThisBook } from "@/lib/recommend.functions";
 
 export type RecommendedBook = Book & { why: string };
 export type RecommendationSection = { key: string; title: string; books: RecommendedBook[] };
+
+const SESSION_ID_STORAGE_KEY = "brs_session_id";
+
+export function getOrCreateSessionId(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const existing = window.localStorage.getItem(SESSION_ID_STORAGE_KEY);
+    if (existing && existing.trim().length > 0) return existing;
+    const generated =
+      typeof window.crypto?.randomUUID === "function"
+        ? window.crypto.randomUUID()
+        : `sess-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    window.localStorage.setItem(SESSION_ID_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return "";
+  }
+}
+
+export function useRecordBookView(bookId: string | undefined) {
+  const qc = useQueryClient();
+  const recordedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const normalizedId = bookId != null ? String(bookId).trim() : "";
+    if (!normalizedId || recordedRef.current === normalizedId) return;
+    recordedRef.current = normalizedId;
+
+    const sessionId = getOrCreateSessionId();
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (sessionId) headers["X-Session-ID"] = sessionId;
+
+    void authFetch("/api/recommendations/events/view", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ book_id: normalizedId }),
+    })
+      .then((res) => {
+        if (res.ok) {
+          void qc.invalidateQueries({ queryKey: ["browsing-history"] });
+        }
+      })
+      .catch(() => {
+        /* non-blocking telemetry */
+      });
+  }, [bookId, qc]);
+}
+
+export function useBrowsingHistory(limit = 12) {
+  const safeLimit = Math.min(50, Math.max(1, limit));
+  return useQuery({
+    queryKey: ["browsing-history", safeLimit],
+    enabled: typeof window !== "undefined",
+    queryFn: async (): Promise<BrowsingHistoryResponse> => {
+      try {
+        const sessionId = getOrCreateSessionId();
+        const headers: Record<string, string> = {};
+        if (sessionId) headers["X-Session-ID"] = sessionId;
+        const res = await authFetch(
+          `/api/recommendations/browsing-history?limit=${safeLimit}`,
+          { headers },
+        );
+        if (!res.ok) {
+          return { keep_browsing: [], inspired_by_history: [] };
+        }
+        const raw = (await res.json()) as Record<string, unknown>;
+        const keep = Array.isArray(raw["keep_browsing"])
+          ? raw["keep_browsing"]
+              .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
+              .map(normalizeBook)
+          : [];
+        const inspired = Array.isArray(raw["inspired_by_history"])
+          ? raw["inspired_by_history"]
+              .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
+              .map(normalizeBook)
+          : [];
+        return { keep_browsing: keep, inspired_by_history: inspired };
+      } catch {
+        return { keep_browsing: [], inspired_by_history: [] };
+      }
+    },
+    staleTime: 60 * 1000,
+  });
+}
+
+export function useAmazonRecs(
+  bookId: string,
+  alsoBoughtFilter = "similar",
+  limit = 24,
+) {
+  return useQuery(amazonRecsQuery(bookId, alsoBoughtFilter, limit));
+}
+
+export function usePopularAuthors(limit = 12) {
+  return useQuery(popularAuthorsQuery(limit));
+}
+
+export function useFollowedAuthors(userId: string | null) {
+  return useQuery({
+    queryKey: ["followed-authors", userId],
+    enabled: Boolean(userId),
+    queryFn: async (): Promise<FollowedAuthor[]> => {
+      try {
+        const res = await authFetch("/api/users/me/followed-authors");
+        if (!res.ok) return [];
+        const rows = (await res.json()) as Record<string, unknown>[];
+        if (!Array.isArray(rows)) return [];
+        return rows.map((r) => ({
+          id: Number(r["id"] ?? 0),
+          author_name: String(r["author_name"] ?? ""),
+          created_at: String(r["created_at"] ?? ""),
+        }));
+      } catch {
+        return [];
+      }
+    },
+    staleTime: 2 * 60 * 1000,
+  });
+}
+
+export function useFollowAuthor(userId: string | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (authorName: string): Promise<FollowedAuthor> => {
+      if (!userId) throw new Error("Sign in to follow authors.");
+      const res = await authFetch("/api/users/me/followed-authors", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ author_name: authorName }),
+      });
+      if (!res.ok) throw new Error("Could not follow author");
+      const raw = (await res.json()) as Record<string, unknown>;
+      return {
+        id: Number(raw["id"] ?? 0),
+        author_name: String(raw["author_name"] ?? authorName),
+        created_at: String(raw["created_at"] ?? new Date().toISOString()),
+      };
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["followed-authors", userId] });
+    },
+  });
+}
+
+export function useUnfollowAuthor(userId: string | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (authorName: string): Promise<void> => {
+      if (!userId) throw new Error("Sign in to follow authors.");
+      const res = await authFetch(
+        `/api/users/me/followed-authors/${encodeURIComponent(authorName)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok) throw new Error("Could not unfollow author");
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["followed-authors", userId] });
+    },
+  });
+}
 
 export function useRecommendationProfile(userId: string | null) {
   return useQuery({

@@ -10,11 +10,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "sample",
     "seed": 42,
     "paths": {
-        "raw": "data",
-        "samples": "samples_data",
+        "raw": "data/raw_data",
+        "samples": "data/samples_data",
         "processed": "data/processed/sample",
         "artifacts": "artifacts",
-        "checkpoints": "checkpoints/sample",
+        "checkpoints": "data/checkpoints/sample",
     },
     "spark": {
         "app_name": "BooksRecommender",

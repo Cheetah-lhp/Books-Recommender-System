@@ -1,10 +1,10 @@
 mode: sample
 seed: 42
 paths:
-  samples: samples_data
+  samples: data/samples_data
   processed: data/processed/demo
   artifacts: artifacts
-  checkpoints: checkpoints/demo
+  checkpoints: data/checkpoints/demo
 spark:
   app_name: BooksRecommenderDemo
   master: local[2]

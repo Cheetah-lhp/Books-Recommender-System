@@ -1,0 +1,771 @@
+"""Amazon-style multi-layer recommendation & browsing history service."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+from datetime import datetime, timezone
+from typing import Any, Iterable, Optional
+
+from sqlalchemy import desc, func, or_
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.database import get_conn
+from app.core.redis_client import cache_delete_prefix, cache_get_json, cache_set_json
+from app.db.models import BookSimilarity, BrowsingHistory, OrderItem, Review, UserBook
+from app.services import ml_client
+from app.services.book_service import format_book
+import app.repositories.book_repo as repo
+
+logger = logging.getLogger(__name__)
+
+AVAILABLE_ALSO_BOUGHT_FILTERS: list[dict[str, str]] = [
+    {"key": "similar", "label": "Similar"},
+    {"key": "series", "label": "Series"},
+    {"key": "author", "label": "Author"},
+    {"key": "categories", "label": "Categories"},
+]
+_VALID_ALSO_BOUGHT_FILTERS = {f["key"] for f in AVAILABLE_ALSO_BOUGHT_FILTERS}
+_ml_down_until: float = 0.0
+
+
+def _cache_ttl(default_max: int = 300) -> int:
+    ttl = int(getattr(settings, "RECOMMENDATION_CACHE_TTL_SECONDS", 600) or 0)
+    if ttl <= 0:
+        return 0
+    return min(ttl, default_max)
+
+
+def _to_int(val: Any) -> Optional[int]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        n = int(s)
+        return n if n >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _hydrate_ordered_ids(
+    book_ids: list[int],
+    exclude_ids: Optional[set[int]] = None,
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    """Fetch book rows for ordered numeric IDs, preserving order and formatting."""
+    excluded = exclude_ids or set()
+    ordered_unique: list[int] = []
+    seen: set[int] = set()
+    for bid in book_ids:
+        if bid is None or bid in excluded or bid in seen:
+            continue
+        seen.add(bid)
+        ordered_unique.append(bid)
+        if len(ordered_unique) >= max(limit * 2, limit):
+            break
+
+    if not ordered_unique:
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for i in range(0, len(ordered_unique), 100):
+        chunk = ordered_unique[i : i + 100]
+        db_type, conn = get_conn()
+        try:
+            rows.extend(repo.get_books_batch(conn, db_type, chunk))
+        finally:
+            conn.close()
+
+    by_id: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        rid = _to_int(row.get("id"))
+        if rid is not None:
+            by_id[rid] = format_book(row)
+
+    result: list[dict[str, Any]] = []
+    for bid in ordered_unique:
+        if bid in by_id:
+            result.append(by_id[bid])
+            if len(result) >= limit:
+                break
+    return result
+
+
+def _ml_candidates(
+    seed_book_ids: list[int],
+    user_id: Optional[str] = None,
+    genres: Optional[list[str]] = None,
+    limit: int = 24,
+) -> list[int]:
+    """Query ML recommender service (:8001) and return web book IDs, or [] if down."""
+    global _ml_down_until
+    if time.monotonic() < _ml_down_until:
+        return []
+    if not seed_book_ids and not genres:
+        return []
+
+    id_map: dict[str, str] = {}
+    if seed_book_ids:
+        db_type, conn = get_conn()
+        try:
+            rows = repo.get_books_batch(conn, db_type, seed_book_ids[:20])
+        finally:
+            conn.close()
+        for row in rows:
+            if row.get("id") is not None and row.get("goodreads_id") is not None:
+                id_map[str(row["id"])] = str(row["goodreads_id"])
+
+    payload = {
+        "userId": user_id,
+        "preferences": {"genres": genres or [], "favorite_books": [str(b) for b in seed_book_ids[:5]]},
+        "history": [{"book_id": str(b), "status": "read"} for b in seed_book_ids[:10]],
+        "ratings": [],
+        "feedback": {"liked": [], "disliked": [], "hidden": []},
+        "candidates": [],
+        "limit": max(1, min(limit, 48)),
+        "id_map": id_map,
+    }
+    response = ml_client.recommend_from_model(payload)
+    if not response or not isinstance(response.get("books"), list):
+        _ml_down_until = time.monotonic() + 30.0
+        return []
+
+    namespace = str(response.get("id_namespace") or "book_id_csv")
+    raw_ids: list[int] = []
+    for item in response["books"]:
+        if isinstance(item, dict):
+            parsed = _to_int(item.get("id"))
+            if parsed is not None:
+                raw_ids.append(parsed)
+    if not raw_ids:
+        return []
+
+    if namespace == "web":
+        return raw_ids[:limit]
+
+    db_type, conn = get_conn()
+    try:
+        rows = repo.get_books_by_goodreads_ids(conn, db_type, raw_ids[:100])
+    finally:
+        conn.close()
+    gid_to_id = {
+        _to_int(r.get("goodreads_id")): _to_int(r.get("id"))
+        for r in rows
+        if r.get("goodreads_id") is not None and r.get("id") is not None
+    }
+    resolved: list[int] = []
+    for gid in raw_ids:
+        wid = gid_to_id.get(gid)
+        if wid is not None:
+            resolved.append(wid)
+    return resolved[:limit]
+
+
+def _similarity_ids(db: Session, book_id: int, limit: int = 24) -> list[int]:
+    try:
+        rows = (
+            db.query(BookSimilarity.similar_book_id)
+            .filter(BookSimilarity.book_id == book_id)
+            .order_by(desc(BookSimilarity.score))
+            .limit(max(1, min(limit, 100)))
+            .all()
+        )
+        return [int(r[0]) for r in rows if r[0] is not None and int(r[0]) != book_id]
+    except Exception:
+        return []
+
+
+def _catalog_similar_ids(target: dict[str, Any], limit: int = 24) -> list[int]:
+    target_id = _to_int(target.get("id"))
+    if target_id is None:
+        return []
+    gid = _to_int(target.get("goodreads_id"))
+    db_type, conn = get_conn()
+    try:
+        tags = repo.get_target_book_categories(conn, db_type, gid if gid is not None else target_id)
+        norm_tags = list(dict.fromkeys(t.strip().lower().replace(" ", "-").replace("_", "-") for t in tags if t and t.strip()))
+        rows = repo.get_similar_books(
+            conn=conn,
+            db_type=db_type,
+            target_id=target_id,
+            author_name=str(target.get("author_name") or ""),
+            language=str(target.get("language") or "en"),
+            book_tag_terms=norm_tags,
+            preferred_tag_terms=[],
+            normalized_tags=norm_tags,
+            limit=max(1, min(limit, 100)),
+        )
+        return [int(r["id"]) for r in rows if r.get("id") is not None]
+    finally:
+        conn.close()
+
+
+def _get_target_book(book_id: int) -> Optional[dict[str, Any]]:
+    db_type, conn = get_conn()
+    try:
+        row = repo.get_book_by_id(conn, db_type, book_id)
+        return format_book(row) if row else None
+    finally:
+        conn.close()
+
+
+def record_book_view(
+    db: Session,
+    user_id: Optional[str],
+    session_id: Optional[str],
+    book_id: str | int,
+) -> dict[str, Any]:
+    """Record or increment a book view for a logged-in user or guest session."""
+    if book_id is None:
+        return {"ok": False, "tracked": False, "view_count": 0}
+    book_id_str = str(book_id).strip()
+    if not book_id_str:
+        return {"ok": False, "tracked": False, "view_count": 0}
+
+    uid = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
+    sid = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+    if not uid and not sid:
+        return {"ok": True, "tracked": False, "view_count": 0}
+
+    now = datetime.now(timezone.utc)
+    existing: Optional[BrowsingHistory] = None
+    if uid:
+        existing = (
+            db.query(BrowsingHistory)
+            .filter(BrowsingHistory.user_id == uid, BrowsingHistory.book_id == book_id_str)
+            .first()
+        )
+    if existing is None and sid:
+        existing = (
+            db.query(BrowsingHistory)
+            .filter(BrowsingHistory.session_id == sid, BrowsingHistory.book_id == book_id_str)
+            .first()
+        )
+
+    if existing is not None:
+        existing.view_count = int(existing.view_count or 0) + 1
+        existing.last_viewed_at = now
+        if uid and not existing.user_id:
+            existing.user_id = uid
+        if sid and not existing.session_id:
+            existing.session_id = sid
+        row = existing
+    else:
+        row = BrowsingHistory(
+            user_id=uid,
+            session_id=sid,
+            book_id=book_id_str,
+            view_count=1,
+            last_viewed_at=now,
+        )
+        db.add(row)
+
+    db.commit()
+    db.refresh(row)
+
+    if uid:
+        cache_delete_prefix(f"amazon:browsing:u:{uid}:")
+    if sid:
+        cache_delete_prefix(f"amazon:browsing:s:{sid}:")
+
+    return {"ok": True, "tracked": True, "view_count": int(row.view_count)}
+
+
+def get_browsing_recommendations(
+    db: Session,
+    user_id: Optional[str],
+    session_id: Optional[str],
+    limit: int = 12,
+) -> dict[str, Any]:
+    """Return keep_browsing and inspired_by_history books for user/session."""
+    safe_limit = max(1, min(int(limit), 50))
+    uid = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
+    sid = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+    if not uid and not sid:
+        return {"keep_browsing": [], "inspired_by_history": []}
+
+    cache_key = (
+        f"amazon:browsing:u:{uid}:{safe_limit}"
+        if uid
+        else f"amazon:browsing:s:{sid}:{safe_limit}"
+    )
+    cached = cache_get_json(cache_key)
+    if isinstance(cached, dict) and "keep_browsing" in cached and "inspired_by_history" in cached:
+        return cached
+
+    query = db.query(BrowsingHistory)
+    if uid and sid:
+        query = query.filter(or_(BrowsingHistory.user_id == uid, BrowsingHistory.session_id == sid))
+    elif uid:
+        query = query.filter(BrowsingHistory.user_id == uid)
+    else:
+        query = query.filter(BrowsingHistory.session_id == sid)
+
+    history_rows = (
+        query.order_by(desc(BrowsingHistory.last_viewed_at), desc(BrowsingHistory.id))
+        .limit(safe_limit * 2)
+        .all()
+    )
+
+    viewed_ids: list[int] = []
+    seen_viewed: set[int] = set()
+    for hr in history_rows:
+        bid = _to_int(hr.book_id)
+        if bid is not None and bid not in seen_viewed:
+            seen_viewed.add(bid)
+            viewed_ids.append(bid)
+            if len(viewed_ids) >= safe_limit:
+                break
+
+    if not viewed_ids:
+        return {"keep_browsing": [], "inspired_by_history": []}
+
+    keep_browsing = _hydrate_ordered_ids(viewed_ids, limit=safe_limit)
+
+    inspired_candidates: list[int] = []
+    inspired_candidates.extend(_ml_candidates(viewed_ids[:5], user_id=uid, limit=safe_limit))
+    for vid in viewed_ids[:3]:
+        inspired_candidates.extend(_similarity_ids(db, vid, limit=max(6, safe_limit)))
+
+    if len(inspired_candidates) < safe_limit and keep_browsing:
+        inspired_candidates.extend(_catalog_similar_ids(keep_browsing[0], limit=safe_limit * 2))
+
+    inspired_by_history = _hydrate_ordered_ids(
+        inspired_candidates,
+        exclude_ids=seen_viewed,
+        limit=safe_limit,
+    )
+
+    payload = {
+        "keep_browsing": keep_browsing,
+        "inspired_by_history": inspired_by_history,
+    }
+    ttl = _cache_ttl(180)
+    if ttl > 0:
+        cache_set_json(cache_key, payload, ttl)
+    return payload
+
+
+def get_frequently_bought_together(
+    db: Session,
+    book_id: int,
+    limit: int = 2,
+) -> dict[str, Any]:
+    """Return companion books frequently bought together with book_id."""
+    safe_limit = max(1, min(int(limit), 10))
+    cache_key = f"amazon:fbt:{book_id}:{safe_limit}"
+    cached = cache_get_json(cache_key)
+    if isinstance(cached, dict) and "books" in cached and "total_price" in cached:
+        return cached
+
+    target = _get_target_book(book_id)
+    if not target:
+        return {"books": [], "total_price": 0.0}
+
+    candidate_ids: list[int] = []
+    book_id_str = str(book_id)
+    try:
+        order_ids = [
+            r[0]
+            for r in db.query(OrderItem.order_id)
+            .filter(OrderItem.book_id == book_id_str)
+            .limit(100)
+            .all()
+        ]
+        if order_ids:
+            co_rows = (
+                db.query(OrderItem.book_id, func.count(OrderItem.id).label("cnt"))
+                .filter(OrderItem.order_id.in_(order_ids), OrderItem.book_id != book_id_str)
+                .group_by(OrderItem.book_id)
+                .order_by(desc("cnt"))
+                .limit(safe_limit * 4)
+                .all()
+            )
+            for bid_raw, _ in co_rows:
+                parsed = _to_int(bid_raw)
+                if parsed is not None:
+                    candidate_ids.append(parsed)
+    except Exception:
+        pass
+
+    candidate_ids.extend(_similarity_ids(db, book_id, limit=safe_limit * 4))
+    if len(candidate_ids) < safe_limit:
+        candidate_ids.extend(_catalog_similar_ids(target, limit=safe_limit * 4))
+
+    books = _hydrate_ordered_ids(candidate_ids, exclude_ids={book_id}, limit=safe_limit)
+    total_price = round(sum(float(b.get("price") or 0) for b in books), 2)
+    payload = {"books": books, "total_price": total_price}
+    ttl = _cache_ttl(300)
+    if ttl > 0:
+        cache_set_json(cache_key, payload, ttl)
+    return payload
+
+
+def get_customers_also_viewed(
+    db: Session,
+    book_id: int,
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    """Return books viewed by customers who also viewed book_id."""
+    safe_limit = max(1, min(int(limit), 100))
+    cache_key = f"amazon:also_viewed:{book_id}:{safe_limit}"
+    cached = cache_get_json(cache_key)
+    if isinstance(cached, list):
+        return cached
+
+    target = _get_target_book(book_id)
+    if not target:
+        return []
+
+    candidate_ids: list[int] = []
+    book_id_str = str(book_id)
+    try:
+        viewers = (
+            db.query(BrowsingHistory.user_id, BrowsingHistory.session_id)
+            .filter(BrowsingHistory.book_id == book_id_str)
+            .order_by(desc(BrowsingHistory.last_viewed_at))
+            .limit(100)
+            .all()
+        )
+        uids = [v[0] for v in viewers if v[0]]
+        sids = [v[1] for v in viewers if v[1]]
+        filters = []
+        if uids:
+            filters.append(BrowsingHistory.user_id.in_(uids))
+        if sids:
+            filters.append(BrowsingHistory.session_id.in_(sids))
+        if filters:
+            co_viewed = (
+                db.query(
+                    BrowsingHistory.book_id,
+                    func.sum(BrowsingHistory.view_count).label("views"),
+                )
+                .filter(or_(*filters), BrowsingHistory.book_id != book_id_str)
+                .group_by(BrowsingHistory.book_id)
+                .order_by(desc("views"))
+                .limit(safe_limit * 2)
+                .all()
+            )
+            for bid_raw, _ in co_viewed:
+                parsed = _to_int(bid_raw)
+                if parsed is not None:
+                    candidate_ids.append(parsed)
+    except Exception:
+        pass
+
+    # Co-reviewers in user_reviews
+    try:
+        rev_users = [
+            r[0]
+            for r in db.query(Review.user_id)
+            .filter(Review.book_id == book_id_str, Review.rating >= 4)
+            .limit(50)
+            .all()
+        ]
+        if rev_users:
+            co_rev = (
+                db.query(Review.book_id, func.count(Review.id).label("cnt"))
+                .filter(Review.user_id.in_(rev_users), Review.book_id != book_id_str, Review.rating >= 4)
+                .group_by(Review.book_id)
+                .order_by(desc("cnt"))
+                .limit(safe_limit)
+                .all()
+            )
+            for bid_raw, _ in co_rev:
+                parsed = _to_int(bid_raw)
+                if parsed is not None:
+                    candidate_ids.append(parsed)
+    except Exception:
+        pass
+
+    # Co-reviewers in Goodreads reviews / sample_reviews
+    gid = _to_int(target.get("goodreads_id"))
+    db_type, conn = get_conn()
+    try:
+        total_books = repo.get_total_count(conn, db_type)
+        candidate_ids.extend(
+            repo.get_co_reviewed_book_ids(
+                conn, db_type, gid if gid is not None else book_id, limit=safe_limit
+            )
+        )
+    finally:
+        conn.close()
+
+    effective_limit = (
+        max(1, min(safe_limit, total_books - 3))
+        if total_books <= safe_limit + 4
+        else safe_limit
+    )
+
+    candidate_ids.extend(_ml_candidates([book_id], limit=effective_limit))
+    candidate_ids.extend(_similarity_ids(db, book_id, limit=effective_limit))
+    if len(candidate_ids) < effective_limit:
+        candidate_ids.extend(_catalog_similar_ids(target, limit=effective_limit * 2))
+
+    books = _hydrate_ordered_ids(candidate_ids, exclude_ids={book_id}, limit=effective_limit)
+    ttl = _cache_ttl(300)
+    if ttl > 0:
+        cache_set_json(cache_key, books, ttl)
+    return books
+
+
+def _build_also_bought_filters(target: Optional[dict[str, Any]]) -> list[dict[str, str]]:
+    filters = list(AVAILABLE_ALSO_BOUGHT_FILTERS)
+    tags = [str(t).strip() for t in ((target or {}).get("tags") or []) if str(t).strip()]
+    if tags:
+        for tag in tags[:2]:
+            filters.append({"key": f"category:{tag}", "label": tag})
+    else:
+        filters.append({"key": "category:fiction", "label": "Fiction"})
+    return filters
+
+
+def get_customers_also_bought_or_read(
+    db: Session,
+    book_id: int,
+    filter_key: str = "similar",
+    limit: int = 24,
+) -> dict[str, Any]:
+    """Return customers_also_bought section filtered by similar|series|author|categories|category:<name>."""
+    safe_limit = max(1, min(int(limit), 100))
+    raw_filter = (filter_key or "similar").strip()
+    is_cat_prefix = raw_filter.lower().startswith("category:") and len(raw_filter) > len("category:")
+    if is_cat_prefix:
+        cat_name = raw_filter.split(":", 1)[1].strip()
+        norm_filter = f"category:{cat_name}"
+    else:
+        norm_filter = raw_filter.lower()
+        if norm_filter not in _VALID_ALSO_BOUGHT_FILTERS:
+            norm_filter = "similar"
+
+    cache_key = f"amazon:also_bought:{book_id}:{norm_filter}:{safe_limit}"
+    cached = cache_get_json(cache_key)
+    if isinstance(cached, dict) and "books" in cached and "available_filters" in cached:
+        return cached
+
+    target = _get_target_book(book_id)
+    available_filters = _build_also_bought_filters(target)
+    if not target:
+        return {
+            "filter": norm_filter,
+            "available_filters": available_filters,
+            "books": [],
+        }
+
+    books: list[dict[str, Any]] = []
+    if is_cat_prefix:
+        db_type, conn = get_conn()
+        try:
+            _, rows = repo.get_books_paginated(
+                conn,
+                db_type,
+                limit=min(100, safe_limit + 5),
+                offset=0,
+                category=[cat_name],
+                sort="bestsellers",
+            )
+        finally:
+            conn.close()
+        books = [
+            format_book(r)
+            for r in rows
+            if _to_int(r.get("id")) != book_id
+        ][:safe_limit]
+    elif norm_filter == "author":
+        author_name = str(target.get("author_name") or "").strip()
+        if author_name and author_name != "Unknown Author":
+            primary_author = author_name.split(",")[0].strip()
+            db_type, conn = get_conn()
+            try:
+                _, rows = repo.get_books_paginated(
+                    conn,
+                    db_type,
+                    limit=min(100, safe_limit + 5),
+                    offset=0,
+                    author=primary_author,
+                    sort="bestsellers",
+                )
+            finally:
+                conn.close()
+            books = [
+                format_book(r)
+                for r in rows
+                if _to_int(r.get("id")) != book_id
+            ][:safe_limit]
+    elif norm_filter == "series":
+        series_name = target.get("series_name")
+        if series_name:
+            db_type, conn = get_conn()
+            try:
+                _, rows = repo.get_books_paginated(
+                    conn,
+                    db_type,
+                    limit=min(100, safe_limit + 5),
+                    offset=0,
+                    q=str(series_name),
+                    sort="published_year",
+                )
+            finally:
+                conn.close()
+            books = [
+                format_book(r)
+                for r in rows
+                if _to_int(r.get("id")) != book_id
+            ][:safe_limit]
+        if not books:
+            candidate_ids = _similarity_ids(db, book_id, limit=safe_limit)
+            if len(candidate_ids) < safe_limit:
+                candidate_ids.extend(_catalog_similar_ids(target, limit=safe_limit))
+            books = _hydrate_ordered_ids(candidate_ids, exclude_ids={book_id}, limit=safe_limit)
+    elif norm_filter == "categories":
+        tags = [str(t) for t in (target.get("tags") or []) if str(t).strip()]
+        if tags:
+            db_type, conn = get_conn()
+            try:
+                _, rows = repo.get_books_paginated(
+                    conn,
+                    db_type,
+                    limit=min(100, safe_limit + 5),
+                    offset=0,
+                    category=tags[:1],
+                    sort="bestsellers",
+                )
+            finally:
+                conn.close()
+            books = [
+                format_book(r)
+                for r in rows
+                if _to_int(r.get("id")) != book_id
+            ][:safe_limit]
+        if not books:
+            books = _hydrate_ordered_ids(
+                _catalog_similar_ids(target, limit=safe_limit * 2),
+                exclude_ids={book_id},
+                limit=safe_limit,
+            )
+    else:
+        # "similar": combine orders, user_books shelves, ML, book_similarity, catalog similar
+        candidate_ids: list[int] = []
+        book_id_str = str(book_id)
+        try:
+            order_ids = [
+                r[0]
+                for r in db.query(OrderItem.order_id)
+                .filter(OrderItem.book_id == book_id_str)
+                .limit(100)
+                .all()
+            ]
+            if order_ids:
+                co_orders = (
+                    db.query(OrderItem.book_id, func.count(OrderItem.id).label("cnt"))
+                    .filter(OrderItem.order_id.in_(order_ids), OrderItem.book_id != book_id_str)
+                    .group_by(OrderItem.book_id)
+                    .order_by(desc("cnt"))
+                    .limit(safe_limit)
+                    .all()
+                )
+                for bid_raw, _ in co_orders:
+                    parsed = _to_int(bid_raw)
+                    if parsed is not None:
+                        candidate_ids.append(parsed)
+        except Exception:
+            pass
+
+        try:
+            shelf_users = [
+                r[0]
+                for r in db.query(UserBook.user_id)
+                .filter(UserBook.book_id == book_id_str)
+                .limit(50)
+                .all()
+            ]
+            if shelf_users:
+                co_shelved = (
+                    db.query(UserBook.book_id, func.count(UserBook.id).label("cnt"))
+                    .filter(UserBook.user_id.in_(shelf_users), UserBook.book_id != book_id_str)
+                    .group_by(UserBook.book_id)
+                    .order_by(desc("cnt"))
+                    .limit(safe_limit)
+                    .all()
+                )
+                for bid_raw, _ in co_shelved:
+                    parsed = _to_int(bid_raw)
+                    if parsed is not None:
+                        candidate_ids.append(parsed)
+        except Exception:
+            pass
+
+        candidate_ids.extend(_ml_candidates([book_id], limit=safe_limit))
+        candidate_ids.extend(_similarity_ids(db, book_id, limit=safe_limit))
+        if len(candidate_ids) < safe_limit:
+            candidate_ids.extend(_catalog_similar_ids(target, limit=safe_limit * 2))
+
+        books = _hydrate_ordered_ids(candidate_ids, exclude_ids={book_id}, limit=safe_limit)
+
+    payload = {
+        "filter": norm_filter,
+        "available_filters": available_filters,
+        "books": books[:safe_limit],
+    }
+    ttl = _cache_ttl(300)
+    if ttl > 0:
+        cache_set_json(cache_key, payload, ttl)
+    return payload
+
+
+def get_related_products(
+    db: Session,
+    book_id: int,
+    exclude_ids: Optional[Iterable[int | str]] = None,
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    """Return broader related products excluding target book_id and exclude_ids."""
+    safe_limit = max(1, min(int(limit), 100))
+    excluded: set[int] = {book_id}
+    if exclude_ids is not None:
+        for raw in exclude_ids:
+            parsed = _to_int(raw)
+            if parsed is not None:
+                excluded.add(parsed)
+
+    excl_key = hashlib.md5(
+        ",".join(str(x) for x in sorted(excluded)).encode("utf-8")
+    ).hexdigest()[:12]
+    cache_key = f"amazon:related:{book_id}:{safe_limit}:{excl_key}"
+    cached = cache_get_json(cache_key)
+    if isinstance(cached, list):
+        return cached
+
+    target = _get_target_book(book_id)
+    if not target:
+        return []
+
+    candidate_ids: list[int] = []
+    candidate_ids.extend(_ml_candidates([book_id], limit=safe_limit + len(excluded)))
+    candidate_ids.extend(_similarity_ids(db, book_id, limit=safe_limit + len(excluded)))
+    candidate_ids.extend(_catalog_similar_ids(target, limit=safe_limit + len(excluded)))
+
+    books = _hydrate_ordered_ids(candidate_ids, exclude_ids=excluded, limit=safe_limit)
+    if len(books) < safe_limit:
+        already = excluded | {_to_int(b.get("id")) for b in books if b.get("id") is not None}
+        db_type, conn = get_conn()
+        try:
+            trending = repo.get_trending_books(conn, db_type, 100)
+        finally:
+            conn.close()
+        for row in trending:
+            rid = _to_int(row.get("id"))
+            if rid is not None and rid not in already:
+                already.add(rid)
+                books.append(format_book(row))
+                if len(books) >= safe_limit:
+                    break
+
+    ttl = _cache_ttl(300)
+    if ttl > 0:
+        cache_set_json(cache_key, books, ttl)
+    return books[:safe_limit]

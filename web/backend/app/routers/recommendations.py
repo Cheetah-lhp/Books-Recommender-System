@@ -1,17 +1,18 @@
 import hashlib
 import json
 import time
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Optional, Union
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, get_optional_user
 from app.core.redis_client import cache_get_json, cache_header, cache_set_json
 from app.db.models import User
 from app.db.session import get_db
+from app.services.amazon_recommender import get_browsing_recommendations, record_book_view
 from app.services.recommender import build_sections, recommend
 
 router = APIRouter(prefix="/api/recommendations", tags=["recommendations"])
@@ -100,3 +101,37 @@ def get_sections(
     user: Annotated[User, Depends(get_current_user)],
 ):
     return {"sections": build_sections(db, user.id)}
+
+
+class BookViewEventIn(BaseModel):
+    book_id: Union[str, int]
+
+
+@router.post("/events/view")
+def post_view_event(
+    body: BookViewEventIn,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[Optional[User], Depends(get_optional_user)],
+    x_session_id: Annotated[Optional[str], Header(alias="X-Session-ID")] = None,
+):
+    return record_book_view(
+        db=db,
+        user_id=user.id if user else None,
+        session_id=x_session_id,
+        book_id=body.book_id,
+    )
+
+
+@router.get("/browsing-history")
+def get_browsing_history(
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[Optional[User], Depends(get_optional_user)],
+    x_session_id: Annotated[Optional[str], Header(alias="X-Session-ID")] = None,
+    limit: int = Query(12, ge=1, le=50),
+):
+    return get_browsing_recommendations(
+        db=db,
+        user_id=user.id if user else None,
+        session_id=x_session_id,
+        limit=limit,
+    )

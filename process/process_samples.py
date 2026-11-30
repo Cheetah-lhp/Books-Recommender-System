@@ -9,8 +9,8 @@ from pyspark.sql.functions import udf, count, col, when, rand, row_number, explo
 
 
 DIR = Path(__file__).parent.parent
-DATA_DIR = DIR / 'data'
-OUTPUT_DIR = DIR / 'samples_data'
+DATA_DIR = DIR / 'data' / 'raw_data'
+OUTPUT_DIR = DIR / 'data' / 'samples_data'
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 retry_strategy = Retry(

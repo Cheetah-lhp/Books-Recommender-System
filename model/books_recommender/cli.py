@@ -27,10 +27,10 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     prepare = subparsers.add_parser("prepare", help="Build model-ready Parquet tables")
-    prepare.add_argument("--config", default="configs/demo.yaml")
+    prepare.add_argument("--config", default="model/configs/demo.yaml")
 
     train = subparsers.add_parser("train", help="Train one or more models")
-    train.add_argument("--config", default="configs/demo.yaml")
+    train.add_argument("--config", default="model/configs/demo.yaml")
     train.add_argument("--models", default="all", help="Comma-separated names or 'all'")
     train.add_argument("--run-id")
 
@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     recommend_parser.add_argument("--top-k", type=int, default=20)
 
     run_all = subparsers.add_parser("run-all", help="Prepare, train, and evaluate")
-    run_all.add_argument("--config", default="configs/demo.yaml")
+    run_all.add_argument("--config", default="model/configs/demo.yaml")
     run_all.add_argument("--models", default="all")
     run_all.add_argument("--run-id")
     export = subparsers.add_parser("export-serving", help="Export a small trained run for Readora")
@@ -78,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
             run_dir = resolve_run(_artifact_root(args.artifacts), args.run_id)
             if not (run_dir / "serving" / "manifest.json").is_file():
                 raise FileNotFoundError(
-                    "This run has no serving bundle. Train with configs/demo.yaml "
+                    "This run has no serving bundle. Train with model/configs/demo.yaml "
                     "or run export-serving --run-id <run_id> first."
                 )
             serve(run_dir, args.host, args.port)

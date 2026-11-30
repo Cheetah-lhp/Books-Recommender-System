@@ -54,9 +54,11 @@ export function clearSession() {
   notify(null);
 }
 
-export function onAuthChange(listener: Listener) {
+export function onAuthChange(listener: Listener): () => void {
   listeners.add(listener);
-  return () => listeners.delete(listener);
+  return () => {
+    listeners.delete(listener);
+  };
 }
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {

@@ -8,7 +8,7 @@ import logging
 import os
 from pathlib import Path
 
-DATA_DIR = Path(__file__).parent.parent / 'data'
+DATA_DIR = Path(__file__).parent.parent / 'data' / 'raw_data'
 OL_LOOKUP_DIR = Path(os.getenv('OL_LOOKUP_DIR', DATA_DIR / 'ol_isbn_lookup'))
 COVER_URL_TEMPLATE = 'https://covers.openlibrary.org/b/id/{cover_id}-L.jpg'
 

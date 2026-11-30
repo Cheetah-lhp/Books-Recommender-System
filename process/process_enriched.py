@@ -17,8 +17,8 @@ from kcore import k_core
 load_dotenv()
 
 BASE_DIR = Path(__file__).parent.parent
-DIR = Path(os.getenv('DATA_DIR', BASE_DIR / 'data'))
-OUTPUT_DIR = Path(os.getenv('OUTPUT_DIR', BASE_DIR / 'full_data'))
+DIR = Path(os.getenv('DATA_DIR', BASE_DIR / 'data' / 'raw_data'))
+OUTPUT_DIR = Path(os.getenv('OUTPUT_DIR', BASE_DIR / 'data' / 'full_data'))
 LOG_DIR = Path(__file__).parent / 'logs'
 LOG_DIR.mkdir(exist_ok=True, parents=True)
 K_CORE = int(os.getenv('K_CORE', '5'))
@@ -57,7 +57,7 @@ def save_to_parquet(df, table_name, partitions=None):
 
 
 # Checkpoint trung gian để chạy lại không phải tính từ đầu
-CKPT_DIR = Path(os.getenv('CKPT_DIR', BASE_DIR / 'checkpoints' / 'full'))
+CKPT_DIR = Path(os.getenv('CKPT_DIR', BASE_DIR / 'data' / 'checkpoints' / 'full'))
 
 
 def ckpt_done(name):

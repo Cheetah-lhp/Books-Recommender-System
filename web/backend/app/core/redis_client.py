@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from typing import Any, Optional
 
 from app.core.config import settings
@@ -7,6 +8,7 @@ from app.core.config import settings
 logger = logging.getLogger("brs.redis")
 _client = None
 _failed = False
+_GLOB_RE = re.compile(r"([*?\[\]\\])")
 
 
 def get_redis():
@@ -51,6 +53,40 @@ def cache_set_json(key: str, value: Any, ttl: int) -> bool:
         return True
     except Exception:
         return False
+
+
+def cache_delete(*keys: str) -> int:
+    if not keys:
+        return 0
+    client = get_redis()
+    if not client:
+        return 0
+    try:
+        return int(client.delete(*keys))
+    except Exception:
+        return 0
+
+
+def cache_delete_prefix(prefix: str) -> int:
+    if not prefix:
+        return 0
+    client = get_redis()
+    if not client:
+        return 0
+    escaped = _GLOB_RE.sub(r"\\\1", prefix)
+    try:
+        deleted = 0
+        batch: list[str] = []
+        for key in client.scan_iter(match=f"{escaped}*", count=100):
+            batch.append(key)
+            if len(batch) >= 500:
+                deleted += int(client.delete(*batch))
+                batch.clear()
+        if batch:
+            deleted += int(client.delete(*batch))
+        return deleted
+    except Exception:
+        return 0
 
 
 def cache_header(hit: bool) -> str:

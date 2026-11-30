@@ -1,4 +1,4 @@
-"""Offline job: precompute book_similarity from tag/category overlap."""
+"""Offline job: precompute book_similarity from tag/category overlap and behavioral co-occurrence."""
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ import json
 import math
 import sys
 from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.core.database import get_conn  # noqa: E402
+import app.repositories.book_repo as repo  # noqa: E402
 
 
 def _tags(raw) -> set[str]:
@@ -39,6 +41,106 @@ def cosine(a: set[str], b: set[str]) -> float:
     return inter / math.sqrt(len(a) * len(b))
 
 
+def _to_int(val) -> int | None:
+    if val is None:
+        return None
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_books(conn, db_type: str, limit: int) -> list[dict]:
+    books: list[dict] = []
+    chunk_size = min(500, max(1, limit))
+    offset = 0
+    while len(books) < limit:
+        batch_limit = min(chunk_size, limit - len(books))
+        _, rows = repo.get_books_paginated(
+            conn, db_type, limit=batch_limit, offset=offset, sort="ratings_count"
+        )
+        if not rows:
+            break
+        for r in rows:
+            bid = _to_int(r.get("id"))
+            if bid is None:
+                continue
+            books.append(
+                {
+                    "id": bid,
+                    "tags": _tags(r.get("tags")),
+                    "author": (r.get("author_name") or "").strip() or None,
+                }
+            )
+        if len(rows) < batch_limit:
+            break
+        offset += len(rows)
+    return books
+
+
+def _add_cooccurrence(
+    co_scores: dict[int, dict[int, float]],
+    grouped_books: dict[str, set[int]],
+    weight: float,
+) -> None:
+    for bids in grouped_books.values():
+        if len(bids) < 2:
+            continue
+        for a, b in combinations(sorted(bids), 2):
+            co_scores[a][b] += weight
+            co_scores[b][a] += weight
+
+
+def _load_behavioral_cooccurrence(conn, valid_ids: set[int]) -> dict[int, dict[int, float]]:
+    co_scores: dict[int, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+
+    # 1. Co-purchased items in order_items
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT order_id, book_id FROM order_items LIMIT 20000")
+            orders_map: dict[str, set[int]] = defaultdict(set)
+            for row in cur.fetchall():
+                oid = repo._row_val(row, "order_id", 0)
+                bid = _to_int(repo._row_val(row, "book_id", 1))
+                if oid is not None and bid is not None and bid in valid_ids:
+                    orders_map[str(oid)].add(bid)
+            _add_cooccurrence(co_scores, orders_map, 0.40)
+    except Exception:
+        pass
+
+    # 2. Co-reviewed positively in user_reviews
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_id, book_id FROM user_reviews WHERE rating >= 4 LIMIT 20000")
+            reviews_map: dict[str, set[int]] = defaultdict(set)
+            for row in cur.fetchall():
+                uid = repo._row_val(row, "user_id", 0)
+                bid = _to_int(repo._row_val(row, "book_id", 1))
+                if uid is not None and bid is not None and bid in valid_ids:
+                    reviews_map[str(uid)].add(bid)
+            _add_cooccurrence(co_scores, reviews_map, 0.25)
+    except Exception:
+        pass
+
+    # 3. Co-viewed in browsing_history
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_id, session_id, book_id FROM browsing_history LIMIT 20000")
+            views_map: dict[str, set[int]] = defaultdict(set)
+            for row in cur.fetchall():
+                uid = repo._row_val(row, "user_id", 0)
+                sid = repo._row_val(row, "session_id", 1)
+                bid = _to_int(repo._row_val(row, "book_id", 2))
+                actor = f"u:{uid}" if uid else (f"s:{sid}" if sid else None)
+                if actor and bid is not None and bid in valid_ids:
+                    views_map[actor].add(bid)
+            _add_cooccurrence(co_scores, views_map, 0.15)
+    except Exception:
+        pass
+
+    return co_scores
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=5000)
@@ -47,104 +149,60 @@ def main():
 
     db_type, conn = get_conn()
     try:
-        with conn.cursor() as cur:
-            is_full = False
-            if db_type == "mysql":
-                cur.execute("SHOW COLUMNS FROM `books` LIKE 'book_id'")
-                is_full = cur.fetchone() is not None
-            else:
-                cur.execute("PRAGMA table_info(books)")
-                cols = {r[1] if isinstance(r, tuple) else r["name"] for r in cur.fetchall()}
-                is_full = "book_id" in cols
-
-            if is_full:
-                sql = (
-                    "SELECT book_id AS id FROM books ORDER BY ratings_count DESC LIMIT %s"
-                    if db_type == "mysql"
-                    else "SELECT book_id AS id FROM books ORDER BY ratings_count DESC LIMIT ?"
-                )
-                cur.execute(sql, (args.limit,))
-                rows = cur.fetchall()
-                book_ids = [int(r["id"] if isinstance(r, dict) else r[0]) for r in rows]
-                tags_map: dict[int, list[str]] = defaultdict(list)
-                author_map: dict[int, str] = {}
-                if book_ids:
-                    ph = ", ".join(["%s" if db_type == "mysql" else "?"] * len(book_ids))
-                    cur.execute(f"SELECT book_id, genres, votes FROM genres WHERE book_id IN ({ph}) ORDER BY votes DESC", book_ids)
-                    for gr in cur.fetchall():
-                        bid = int(gr["book_id"] if isinstance(gr, dict) else gr[0])
-                        gname = gr["genres"] if isinstance(gr, dict) else gr[1]
-                        votes = gr["votes"] if isinstance(gr, dict) else gr[2]
-                        if (votes is None or votes > 0) and gname:
-                            tags_map[bid].append(str(gname))
-                    cur.execute(
-                        f"SELECT bam.book_id, a.name FROM book_authors_map bam "
-                        f"JOIN authors a ON a.author_id = bam.author_id WHERE bam.book_id IN ({ph})",
-                        book_ids,
-                    )
-                    for ar in cur.fetchall():
-                        bid = int(ar["book_id"] if isinstance(ar, dict) else ar[0])
-                        aname = ar["name"] if isinstance(ar, dict) else ar[1]
-                        if bid not in author_map and aname:
-                            author_map[bid] = str(aname)
-                books = [
-                    {"id": bid, "tags": _tags(tags_map.get(bid, [])), "author": author_map.get(bid)}
-                    for bid in book_ids
-                ]
-            else:
-                sql = (
-                    "SELECT id, tags, author_name FROM books ORDER BY ratings_count DESC LIMIT %s"
-                    if db_type == "mysql"
-                    else "SELECT id, tags, author_name FROM books ORDER BY ratings_count DESC LIMIT ?"
-                )
-                cur.execute(sql, (args.limit,))
-                rows = cur.fetchall()
-
-                books = []
-                for r in rows:
-                    if isinstance(r, dict):
-                        books.append({"id": int(r["id"]), "tags": _tags(r.get("tags")), "author": r.get("author_name")})
-                    else:
-                        books.append({"id": int(r[0]), "tags": _tags(r[1]), "author": r[2]})
+        books = _load_books(conn, db_type, args.limit)
+        id_to_idx = {b["id"]: i for i, b in enumerate(books)}
+        valid_ids = set(id_to_idx.keys())
+        co_scores = _load_behavioral_cooccurrence(conn, valid_ids)
 
         # Inverted index for candidate generation
         tag_index: dict[str, list[int]] = defaultdict(list)
+        author_index: dict[str, list[int]] = defaultdict(list)
         for i, b in enumerate(books):
             for t in b["tags"]:
                 tag_index[t].append(i)
+            if b["author"] and b["author"] != "Unknown Author":
+                author_index[b["author"]].append(i)
 
         pairs: list[tuple[int, int, float]] = []
         for i, b in enumerate(books):
-            candidates = set()
+            bid = b["id"]
+            candidates: set[int] = set()
             for t in b["tags"]:
                 for j in tag_index[t]:
                     if j != i:
                         candidates.add(j)
-            scored = []
+            if b["author"] and b["author"] in author_index:
+                for j in author_index[b["author"]]:
+                    if j != i:
+                        candidates.add(j)
+            for other_id in co_scores.get(bid, {}):
+                j = id_to_idx.get(other_id)
+                if j is not None and j != i:
+                    candidates.add(j)
+
+            scored: list[tuple[int, float]] = []
             for j in candidates:
                 other = books[j]
+                other_id = other["id"]
                 score = cosine(b["tags"], other["tags"])
-                if b["author"] and b["author"] == other["author"]:
+                if b["author"] and b["author"] != "Unknown Author" and b["author"] == other["author"]:
                     score += 0.15
+                score += co_scores.get(bid, {}).get(other_id, 0.0)
                 if score > 0:
-                    scored.append((other["id"], score))
+                    scored.append((other_id, round(float(score), 6)))
             scored.sort(key=lambda x: x[1], reverse=True)
             for sim_id, score in scored[: args.top_k]:
-                pairs.append((b["id"], sim_id, float(score)))
+                pairs.append((bid, sim_id, score))
 
         with conn.cursor() as cur:
-            if db_type == "mysql":
-                cur.execute("DELETE FROM book_similarity")
-                cur.executemany(
-                    "INSERT INTO book_similarity (book_id, similar_book_id, score) VALUES (%s, %s, %s)",
-                    pairs,
+            cur.execute("DELETE FROM book_similarity")
+            if pairs:
+                sql = (
+                    "INSERT INTO book_similarity (book_id, similar_book_id, score) VALUES (%s, %s, %s)"
+                    if db_type == "mysql"
+                    else "INSERT INTO book_similarity (book_id, similar_book_id, score) VALUES (?, ?, ?)"
                 )
-            else:
-                cur.execute("DELETE FROM book_similarity")
-                cur.executemany(
-                    "INSERT INTO book_similarity (book_id, similar_book_id, score) VALUES (?, ?, ?)",
-                    pairs,
-                )
+                cur.executemany(sql, pairs)
             if hasattr(conn, "commit"):
                 conn.commit()
         print(f"[similarity] wrote {len(pairs)} edges for {len(books)} books")

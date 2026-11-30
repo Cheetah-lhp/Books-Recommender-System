@@ -1,16 +1,29 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
+import { BookOpen, Sparkles, UserCheck } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { AppShell } from "@/components/readora/AppShell";
-import { BookCard, SectionHeader } from "@/components/readora/BookCard";
+import { BookCard, BookCover, SectionHeader } from "@/components/readora/BookCard";
+import { BookCarousel } from "@/components/readora/BookCarousel";
+import { Rating } from "@/components/readora/Rating";
 import { Button } from "@/components/ui/button";
+import {
+  bestsellersQuery,
+  booksFilteredPageQuery,
+  newReleasesQuery,
+} from "@/features/books/queries";
 import { myReviewsQuery } from "@/features/reviews/queries";
 import { useAuth } from "@/lib/auth";
-import { booksPageQuery } from "@/lib/data";
+import { READORA_CATEGORY_DEFS } from "@/lib/categories";
 import { useI18n } from "@/lib/i18n";
 import { RATING_THRESHOLD } from "@/lib/library";
-import { useForYou, useRecommendationProfile } from "@/lib/recommend";
+import {
+  useBrowsingHistory,
+  useForYou,
+  usePopularAuthors,
+  useRecommendationProfile,
+} from "@/lib/recommend";
 
 export const Route = createFileRoute("/discover/")({
   head: () => ({
@@ -29,6 +42,7 @@ function DiscoverPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(48);
   const allBooksRef = useRef<HTMLElement>(null);
+
   const { user } = useAuth();
   const { data: profile } = useRecommendationProfile(user?.id ?? null);
   const { data: myReviews = [] } = useQuery(myReviewsQuery(user?.id ?? null));
@@ -37,15 +51,27 @@ function DiscoverPage() {
   const ready = Boolean(user) && ratedCount >= RATING_THRESHOLD;
   const { data: forYou } = useForYou(ready ? user?.id ?? null : null);
 
+  const { data: browsingHistory } = useBrowsingHistory(12);
+  const { data: newReleases = [], isLoading: newReleasesLoading } = useQuery(
+    newReleasesQuery(15, "all"),
+  );
+  const { data: bestsellers = [], isLoading: bestsellersLoading } = useQuery(
+    bestsellersQuery(15, "all"),
+  );
+  const { data: popularAuthors = [], isLoading: authorsLoading } = usePopularAuthors(10);
+
   const {
     data: bookPage,
     isLoading: booksLoading,
     isFetching: booksFetching,
   } = useQuery({
-    ...booksPageQuery(page, pageSize),
+    ...booksFilteredPageQuery({ page, limit: pageSize, format: "all", sort: "rating" }),
     placeholderData: keepPreviousData,
   });
   const all = bookPage?.books ?? [];
+
+  const keepBrowsing = browsingHistory?.keep_browsing ?? [];
+  const inspiredByHistory = browsingHistory?.inspired_by_history ?? [];
 
   const handlePageChange = (newPage: number) => {
     setPage(newPage);
@@ -56,6 +82,7 @@ function DiscoverPage() {
 
   return (
     <AppShell>
+
       {!user ? (
         <section className="mb-8 rounded-2xl border border-border bg-card p-6 shadow-card">
           <h1 className="font-display text-2xl font-bold text-foreground">{t("discover.signInTitle")}</h1>
@@ -110,7 +137,7 @@ function DiscoverPage() {
       ) : null}
 
       {ready && forYou?.sections?.length ? (
-        <div className="space-y-10">
+        <div className="mb-10 space-y-8">
           <div>
             <h1 className="font-display text-2xl font-extrabold text-foreground sm:text-3xl">
               {t("discover.recsTitle")}
@@ -123,18 +150,148 @@ function DiscoverPage() {
             </p>
           </div>
           {forYou.sections.map((section) => (
-            <section key={section.key}>
-              <SectionHeader title={section.title} />
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-                {section.books.slice(0, 5).map((book) => (
-                  <BookCard key={String(book.id)} book={book as never} />
-                ))}
-              </div>
-            </section>
+            <BookCarousel
+              key={section.key}
+              title={section.title}
+              books={section.books}
+            />
           ))}
         </div>
       ) : null}
 
+      {/* Keep Browsing & Inspired by browsing history */}
+      {keepBrowsing.length > 0 ? (
+        <div className="mb-8">
+          <BookCarousel title={t("store.keepBrowsing")} books={keepBrowsing} />
+        </div>
+      ) : null}
+
+      {inspiredByHistory.length > 0 ? (
+        <div className="mb-8">
+          <BookCarousel title={t("store.inspiredByHistory")} books={inspiredByHistory} />
+        </div>
+      ) : null}
+
+      {/* What everyone's reading — New releases */}
+      <div className="mb-8">
+        <BookCarousel
+          title={t("store.newReleases")}
+          books={newReleases}
+          isLoading={newReleasesLoading}
+        />
+      </div>
+
+      {/* Best sellers */}
+      <div className="mb-8">
+        <BookCarousel
+          title={t("store.bestSellers")}
+          books={bestsellers}
+          isLoading={bestsellersLoading}
+          seeMoreTo="/top-rated"
+        />
+      </div>
+
+      {/* Popular authors & series */}
+      <section className="mb-10">
+        <SectionHeader title={t("store.popularAuthors")} />
+        {authorsLoading ? (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+            {[0, 1, 2, 3, 4].map((slot) => (
+              <div key={slot} className="surface-card h-28 animate-pulse p-4" />
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+            {popularAuthors.slice(0, 10).map((author) => (
+              <Link
+                key={author.author_name}
+                to="/author/$authorName"
+                params={{ authorName: author.author_name }}
+                className="surface-card group flex items-center gap-3 p-3.5 transition-colors hover:border-gold/50"
+              >
+                {author.top_book ? (
+                  <BookCover book={author.top_book} className="h-16 w-11 shrink-0 rounded-lg" />
+                ) : (
+                  <div className="flex h-16 w-11 shrink-0 items-center justify-center rounded-lg border border-border bg-secondary text-gold">
+                    <UserCheck className="h-5 w-5" />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-bold text-foreground transition-colors group-hover:text-gold">
+                    {author.author_name}
+                  </p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    {t("store.booksCount").replace("{count}", String(author.book_count))}
+                  </p>
+                  <div className="mt-1 flex items-center gap-2">
+                    <Rating value={author.avg_rating} className="text-xs" />
+                    {author.top_book?.series_name ? (
+                      <span className="truncate rounded-full bg-gold/15 px-2 py-0.5 text-[10px] font-semibold text-gold">
+                        {author.top_book.series_name}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              </Link>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Explore top categories */}
+      <section className="mb-10">
+        <SectionHeader
+          title={t("store.exploreCategories")}
+          subtitle={t("categories.sub")}
+          action={
+            <Button asChild variant="outline" size="sm" className="rounded-full">
+              <Link to="/discover/categories">{t("action.viewAll")}</Link>
+            </Button>
+          }
+        />
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-5">
+          {READORA_CATEGORY_DEFS.map((cat) => (
+            <Link
+              key={cat.slug}
+              to="/category/$slug"
+              params={{ slug: cat.slug }}
+              className="surface-card group flex items-center gap-2.5 px-4 py-3 text-sm font-semibold text-foreground transition-colors hover:border-gold/60 hover:text-gold"
+            >
+              <BookOpen className="h-4 w-4 shrink-0 text-gold" />
+              <span className="truncate">{cat.name}</span>
+            </Link>
+          ))}
+        </div>
+      </section>
+
+      {/* AI Recommender banner */}
+      <section className="mb-10 overflow-hidden rounded-3xl border border-gold/40 bg-card p-6 shadow-card sm:p-8">
+        <div className="flex flex-col items-start justify-between gap-5 md:flex-row md:items-center">
+          <div className="max-w-2xl">
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-gold/40 bg-gold/10 px-3 py-1 text-xs font-bold uppercase tracking-wider text-gold">
+              <Sparkles className="h-3.5 w-3.5" />
+              AI Recommender
+            </div>
+            <h2 className="mt-3 font-display text-2xl font-extrabold text-foreground sm:text-3xl">
+              {t("store.aiBannerTitle")}
+            </h2>
+            <p className="mt-1.5 text-sm text-muted-foreground sm:text-base">
+              {t("store.aiBannerSub")}
+            </p>
+          </div>
+          <Button
+            asChild
+            className="shrink-0 rounded-full bg-gold px-6 py-5 text-sm font-bold text-gold-foreground hover:bg-gold/90"
+          >
+            <Link to="/recommend">
+              <Sparkles className="me-1.5 h-4 w-4" />
+              {t("store.aiBannerCta")}
+            </Link>
+          </Button>
+        </div>
+      </section>
+
+      {/* Full catalog grid */}
       <section ref={allBooksRef} className="mt-10 scroll-mt-20">
         <SectionHeader
           title={t("discover.allBooks")}
@@ -196,18 +353,6 @@ function DiscoverPage() {
         ) : (
           <p className="text-sm text-muted-foreground">No books found.</p>
         )}
-      </section>
-
-      <section className="mt-10">
-        <SectionHeader
-          title={t("categories.title")}
-          subtitle={t("categories.sub")}
-          action={
-            <Button asChild variant="outline" size="sm" className="rounded-full">
-              <Link to="/discover/categories">{t("action.viewAll")}</Link>
-            </Button>
-          }
-        />
       </section>
     </AppShell>
   );

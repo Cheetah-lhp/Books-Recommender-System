@@ -8,7 +8,7 @@ from pyspark.sql.functions import count, col, when, rand, row_number, explode, r
 from book_enrichment import BOOK_SERIES_SCHEMA, book_series_pairs, enrich_books, load_ol_lookup, remap_similar_books
 
 DIR = Path(__file__).parent.parent
-DATA_DIR = DIR / 'data'
+DATA_DIR = DIR / 'data' / 'raw_data'
 target_dir = sys.argv[1] if len(sys.argv) > 1 else os.getenv('OUTPUT_DIR', 'test_data')
 OUTPUT_DIR = Path(target_dir)
 if not OUTPUT_DIR.is_absolute():

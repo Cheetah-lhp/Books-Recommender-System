@@ -39,7 +39,7 @@ def _mysql_ssl_args():
         return {"ca": DB_SSL_CA, "check_hostname": DB_SSL_MODE == "VERIFY_IDENTITY"}
     return {}
 SQLITE_PATH = Path(os.getenv("SQLITE_PATH", str(BASE_DIR / "books.db")))
-SAMPLES_DIR = Path(os.getenv("SAMPLES_DIR", str(PROJECT_DIR / "samples_data")))
+SAMPLES_DIR = Path(os.getenv("SAMPLES_DIR", str(PROJECT_DIR / "data" / "samples_data")))
 
 
 def get_db_connection():
