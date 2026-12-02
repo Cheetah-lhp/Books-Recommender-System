@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from books_recommender.artifacts import create_run, update_manifest
@@ -47,7 +48,10 @@ def train_models(
     }
     for name in selected:
         if name in trainers:
+            print(f"Training {name}...", flush=True)
+            started = monotonic()
             trainers[name](spark, config, run_dir)
+            print(f"Trained {name} in {(monotonic() - started) / 60:.1f} minutes", flush=True)
     if config.get("serving", {}).get("enabled") and {"als", "content"}.issubset(selected):
         from books_recommender.serving.export import export_serving
 
