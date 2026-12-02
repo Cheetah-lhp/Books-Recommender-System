@@ -32,7 +32,23 @@ Internet và chạy các cell theo thứ tự. Chế độ `sample` mặc địn
 Parquet mẫu từ nhánh `demo-ete` ngay trên Kaggle. Nếu repo GitHub là private,
 gắn Kaggle Secret `GITHUB_TOKEN` có quyền đọc repo. Chế độ `full` cần gắn bộ Parquet
 thật vào Kaggle Input rồi đặt `MODE = "full"` và, nếu cần, `DATA_ROOT` trong cell
-tham số. Notebook mặc định đánh giá thử 20 người dùng; đặt
+tham số. Nếu Input chỉ có Git LFS pointer, để `DATA_ROOT = ""` và đặt
+`FETCH_FULL_LFS = True` để tải riêng sáu bảng cần thiết lên Kaggle (~1,94 GiB;
+tính vào hạn mức GitHub LFS của repo).
+
+Ở chế độ full, mỗi lần chạy cell train chỉ huấn luyện một mô hình. Chạy lại cell
+cho tới khi không còn mô hình nào; notebook bỏ item-item trong lượt full vì bước
+ghép cặp sách dễ vượt RAM và disk Kaggle. Mỗi mô hình chạy trong một tiến trình
+Spark riêng. Manifest ghi `completed_models`; nếu bị ngắt trong cùng phiên,
+chạy lại cell để bỏ qua các mô hình đã hoàn tất. Artifacts full nằm ở
+`/kaggle/working/books-results/artifacts/`. Sau mỗi mô hình, chọn **Save Version →
+Quick Save** và bật lưu output files. Để tiếp tục ở phiên Kaggle mới, gắn output
+đã lưu làm Input, đặt `RESUME_RUN_ID` và `RESUME_ARTIFACTS_FROM` tới thư mục run
+artifact; sau đó cần chạy lại `prepare` vì dữ liệu tạm không được giữ qua phiên.
+Kaggle chỉ lưu tối đa 20 GiB output, nên kiểm tra kích thước artifact notebook in
+ra trước khi lưu phiên bản.
+
+Notebook mặc định đánh giá thử 20 người dùng; đặt
 `EVAL_MAX_USERS = None` khi muốn đánh giá toàn tập và đã chuẩn bị đủ thời gian,
 tài nguyên. Báo cáo được lưu dưới `/kaggle/working/books-results/reports/`.
 

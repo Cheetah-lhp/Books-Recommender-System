@@ -49,12 +49,13 @@ def train_als(spark, config: dict[str, Any], run_dir: Path) -> None:
 
     options = dict(config["models"]["als"])
     interactions = spark.read.parquet(str(Path(config["paths"]["processed"]) / "interactions"))
-    train = interactions.filter(F.col("split") == "train").cache()
-    validation = interactions.filter(F.col("split") == "validation").cache()
+    train = interactions.filter(F.col("split") == "train")
     tuning_results: list[dict[str, Any]] = []
 
     tune = options.get("tune", {})
     if tune.get("enabled"):
+        train = train.cache()
+        validation = interactions.filter(F.col("split") == "validation").cache()
         best_score = -1.0
         best_params: dict[str, Any] | None = None
         for rank, reg_param, alpha in itertools.product(
@@ -83,7 +84,8 @@ def train_als(spark, config: dict[str, Any], run_dir: Path) -> None:
         {key: options[key] for key in ("rank", "max_iter", "reg_param", "alpha")},
     )
     train.unpersist()
-    validation.unpersist()
+    if tune.get("enabled"):
+        validation.unpersist()
 
 
 def load_als(run_dir: Path):

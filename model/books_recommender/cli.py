@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--config", default="model/configs/demo.yaml")
     train.add_argument("--models", default="all", help="Comma-separated names or 'all'")
     train.add_argument("--run-id")
+    train.add_argument("--resume", action="store_true", help="Continue an existing run")
 
     evaluate = subparsers.add_parser("evaluate", help="Evaluate a trained run")
     evaluate.add_argument("--run-id", required=True)
@@ -102,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "prepare":
             print(json.dumps(prepare_dataset(spark, config), indent=2, ensure_ascii=False))
         elif args.command == "train":
-            identifier, _ = train_models(spark, config, _csv(args.models), args.run_id)
+            identifier, _ = train_models(spark, config, _csv(args.models), args.run_id, args.resume)
             print(json.dumps({"run_id": identifier, "status": "trained"}, indent=2))
         elif args.command == "evaluate":
             print(json.dumps(evaluate_run(spark, config, run_dir), indent=2, ensure_ascii=False))
