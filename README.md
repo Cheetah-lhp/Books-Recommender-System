@@ -25,6 +25,17 @@ hoặc tại đường dẫn đã cấu hình.
 python -m books_recommender.cli prepare --config model/configs/demo.yaml
 ```
 
+## Chạy trên Kaggle
+
+Mở [notebook pipeline Kaggle](notebooks/kaggle_pipeline.ipynb) trên Kaggle, bật
+Internet và chạy các cell theo thứ tự. Chế độ `sample` mặc định tự lấy code và
+Parquet mẫu từ nhánh `demo-ete` ngay trên Kaggle. Nếu repo GitHub là private,
+gắn Kaggle Secret `GITHUB_TOKEN` có quyền đọc repo. Chế độ `full` cần gắn bộ Parquet
+thật vào Kaggle Input rồi đặt `MODE = "full"` và, nếu cần, `DATA_ROOT` trong cell
+tham số. Notebook mặc định đánh giá thử 20 người dùng; đặt
+`EVAL_MAX_USERS = None` khi muốn đánh giá toàn tập và đã chuẩn bị đủ thời gian,
+tài nguyên. Báo cáo được lưu dưới `/kaggle/working/books-results/reports/`.
+
 ## Đánh giá offline
 
 Bộ đánh giá xuất `recall@K`, `ndcg@K` và `catalog_coverage@K` cho các giá trị K
