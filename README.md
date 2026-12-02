@@ -45,6 +45,9 @@ chạy lại cell để bỏ qua các mô hình đã hoàn tất. Artifacts full
 Quick Save** và bật lưu output files. Để tiếp tục ở phiên Kaggle mới, gắn output
 đã lưu làm Input, đặt `RESUME_RUN_ID` và `RESUME_ARTIFACTS_FROM` tới thư mục run
 artifact; sau đó cần chạy lại `prepare` vì dữ liệu tạm không được giữ qua phiên.
+ALS full dùng 64 user blocks và 64 item blocks thay vì mặc định 10 của Spark để
+giảm kích thước mỗi block khi tạo mô hình; đây là biện pháp giảm nguy cơ tràn
+Java heap, không bảo đảm Kaggle đủ tài nguyên để train toàn bộ 206 triệu tương tác.
 Kaggle chỉ lưu tối đa 20 GiB output, nên kiểm tra kích thước artifact notebook in
 ra trước khi lưu phiên bản.
 
