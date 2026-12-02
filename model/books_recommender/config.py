@@ -12,6 +12,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "paths": {
         "raw": "data/raw_data",
         "samples": "data/samples_data",
+        "parquet": "data/samples_data",
         "processed": "data/processed/sample",
         "artifacts": "artifacts",
         "checkpoints": "data/checkpoints/sample",
@@ -23,7 +24,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "shuffle_partitions": 16,
     },
     "data": {
-        "source": "raw_goodreads",
+        "source": "parquet_tables",
         "sample_users": 10000,
         "min_user_positives": 5,
         "split_strategy": "per_user",
@@ -66,7 +67,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
     root = find_repo_root(config_path.parent)
     config["config_path"] = str(config_path)
     config["repo_root"] = str(root)
-    for key in ("raw", "samples", "processed", "artifacts", "checkpoints"):
+    for key in ("raw", "samples", "parquet", "processed", "artifacts", "checkpoints"):
         value = Path(config["paths"][key])
         config["paths"][key] = str(value if value.is_absolute() else (root / value).resolve())
     validate_config(config)
@@ -74,8 +75,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
 
 
 def validate_config(config: dict[str, Any]) -> None:
-    if config["data"]["source"] not in {"raw_goodreads", "sample_parquet"}:
-        raise ValueError("data.source must be 'raw_goodreads' or 'sample_parquet'")
+    if config["data"]["source"] not in {"raw_goodreads", "sample_parquet", "parquet_tables"}:
+        raise ValueError("data.source must be 'raw_goodreads', 'sample_parquet', or 'parquet_tables'")
     if config["mode"] not in {"sample", "full"}:
         raise ValueError("mode must be 'sample' or 'full'")
     if config["data"]["split_strategy"] not in {"per_user", "temporal_reviews"}:

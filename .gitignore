@@ -1,6 +1,10 @@
 logs/
 artifacts/
 data/checkpoints/
+/data/processed/
+/data/demo_catalog.db
+/build/
+/src/*.egg-info/
 .venv/
 .vscode/
 .env

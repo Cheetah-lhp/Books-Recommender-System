@@ -37,6 +37,9 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate = subparsers.add_parser("evaluate", help="Evaluate a trained run")
     evaluate.add_argument("--run-id", required=True)
     evaluate.add_argument("--artifacts", default="artifacts")
+    evaluate.add_argument(
+        "--max-users", type=int, help="Deterministically evaluate only N test users (smoke run)"
+    )
 
     recommend_parser = subparsers.add_parser("recommend", help="Generate top-N recommendations")
     recommend_parser.add_argument("--run-id", required=True)
@@ -88,6 +91,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             run_dir = resolve_run(_artifact_root(args.artifacts), args.run_id)
             config = load_run(run_dir)
+        if args.command == "evaluate" and args.max_users is not None:
+            if args.max_users <= 0:
+                raise ValueError("--max-users must be positive")
+            config["evaluation"]["max_users"] = args.max_users
         if args.command in {"prepare", "run-all"}:
             validate_raw_files(config)
         spark = create_spark(config)

@@ -25,6 +25,20 @@ def ndcg_at_k(recommended: Iterable[int], relevant: set[int], k: int) -> float:
     return sum(gains) / ideal if ideal else 0.0
 
 
+def catalog_coverage_at_k(recommendations: Iterable[Iterable[int]], catalog: Iterable[int], k: int) -> float:
+    """Fraction of catalog works appearing in at least one user's top-K list."""
+    catalog_ids = set(catalog)
+    if not catalog_ids or k <= 0:
+        return 0.0
+    recommended = {
+        item
+        for ranking in recommendations
+        for item in list(ranking)[:k]
+        if item in catalog_ids
+    }
+    return len(recommended) / len(catalog_ids)
+
+
 def average_precision_at_k(recommended: Iterable[int], relevant: set[int], k: int) -> float:
     if not relevant:
         return 0.0
@@ -45,7 +59,6 @@ def reciprocal_rank(recommended: Iterable[int], relevant: set[int], k: int) -> f
 
 
 def spark_ranking_metrics(predictions, truth, ks: list[int]) -> dict[str, float]:
-    from pyspark.sql import Window
     from pyspark.sql import functions as F
 
     truth = truth.select("user_id", "item_idx").dropDuplicates().cache()
@@ -60,26 +73,14 @@ def spark_ranking_metrics(predictions, truth, ks: list[int]) -> dict[str, float]
             .fillna(0, subset=["hit"])
             .withColumn("discounted_gain", F.col("hit") / F.log2(F.col("rank") + F.lit(1)))
         )
-        cumulative = (
-            Window.partitionBy("user_id")
-            .orderBy("rank")
-            .rowsBetween(Window.unboundedPreceding, Window.currentRow)
-        )
-        marked = marked.withColumn("hits_so_far", F.sum("hit").over(cumulative)).withColumn(
-            "ap_term",
-            F.when(F.col("hit") == 1, F.col("hits_so_far") / F.col("rank")).otherwise(0.0),
-        )
         per_user = marked.groupBy("user_id").agg(
             F.sum("hit").alias("hits"),
             F.sum("discounted_gain").alias("dcg"),
-            F.sum("ap_term").alias("ap_sum"),
-            F.min(F.when(F.col("hit") == 1, F.col("rank"))).alias("first_hit_rank"),
         )
         complete = (
             users.join(truth_counts, "user_id")
             .join(per_user, "user_id", "left")
-            .fillna(0.0, subset=["hits", "dcg", "ap_sum"])
-            .withColumn("precision", F.col("hits") / F.lit(float(k)))
+            .fillna(0.0, subset=["hits", "dcg"])
             .withColumn("recall", F.col("hits") / F.col("truth_count"))
             .withColumn(
                 "ideal_dcg",
@@ -92,27 +93,44 @@ def spark_ranking_metrics(predictions, truth, ks: list[int]) -> dict[str, float]
                 "ndcg",
                 F.when(F.col("ideal_dcg") > 0, F.col("dcg") / F.col("ideal_dcg")).otherwise(0.0),
             )
-            .withColumn("map", F.col("ap_sum") / F.least(F.lit(k), F.col("truth_count")))
-            .withColumn(
-                "mrr",
-                F.when(
-                    F.col("first_hit_rank").isNotNull(), 1.0 / F.col("first_hit_rank")
-                ).otherwise(0.0),
-            )
-            .withColumn("hit_rate", F.when(F.col("hits") > 0, 1.0).otherwise(0.0))
         )
         row = complete.agg(
-            F.avg("precision").alias("precision"),
             F.avg("recall").alias("recall"),
             F.avg("ndcg").alias("ndcg"),
-            F.avg("map").alias("map"),
-            F.avg("mrr").alias("mrr"),
-            F.avg("hit_rate").alias("hit_rate"),
         ).first()
-        for metric in ("precision", "recall", "ndcg", "map", "mrr", "hit_rate"):
+        for metric in ("recall", "ndcg"):
             results[f"{metric}@{k}"] = float(row[metric] or 0.0)
     truth.unpersist()
     return results
+
+
+def spark_catalog_coverage(predictions, books, ks: list[int]) -> dict[str, float]:
+    from pyspark.sql import functions as F
+
+    unique_books = books.select("item_idx").dropDuplicates().cache()
+    try:
+        catalog_size = unique_books.count()
+        if not catalog_size:
+            return {f"catalog_coverage@{k}": 0.0 for k in ks}
+        first_ranks = (
+            predictions.filter(F.col("rank") <= max(ks))
+            .select("item_idx", "rank")
+            .join(unique_books, "item_idx", "inner")
+            .groupBy("item_idx")
+            .agg(F.min("rank").alias("first_rank"))
+        )
+        counts = first_ranks.agg(
+            *[
+                F.sum(F.when(F.col("first_rank") <= int(k), 1).otherwise(0)).alias(f"k{k}")
+                for k in ks
+            ]
+        ).first()
+        return {
+            f"catalog_coverage@{k}": float(counts[f"k{k}"] or 0) / catalog_size
+            for k in ks
+        }
+    finally:
+        unique_books.unpersist()
 
 
 def catalog_metrics(predictions, train, books, k: int) -> dict[str, float]:

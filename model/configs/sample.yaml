@@ -2,7 +2,7 @@ mode: sample
 seed: 42
 
 paths:
-  raw: data/raw_data
+  parquet: data/samples_data
   processed: data/processed/sample
   artifacts: artifacts
   checkpoints: data/checkpoints/sample
@@ -14,7 +14,7 @@ spark:
   shuffle_partitions: 16
 
 data:
-  source: raw_goodreads
+  source: parquet_tables
   sample_users: 10000
   min_user_positives: 5
   split_strategy: per_user

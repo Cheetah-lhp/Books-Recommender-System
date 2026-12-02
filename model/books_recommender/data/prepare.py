@@ -12,6 +12,14 @@ CORE_FILES = {
     "book_map": "book_id_map.csv",
     "interactions": "goodreads_interactions.csv",
 }
+PARQUET_SOURCES = {"sample_parquet", "parquet_tables"}
+
+
+def _is_lfs_pointer(path: Path) -> bool:
+    if path.stat().st_size >= 256:
+        return False
+    with path.open("rb") as handle:
+        return handle.read(48).startswith(b"version https://git-lfs.github.com/spec/v1")
 
 
 def _resolve_raw(raw_dir: Path, name: str) -> Path | None:
@@ -25,17 +33,31 @@ def _resolve_raw(raw_dir: Path, name: str) -> Path | None:
 
 
 def validate_raw_files(config: dict[str, Any]) -> dict[str, Path]:
-    if config["data"]["source"] == "sample_parquet":
-        root = Path(config["paths"]["samples"])
+    if config["data"]["source"] in PARQUET_SOURCES:
+        path_key = "samples" if config["data"]["source"] == "sample_parquet" else "parquet"
+        root = Path(config["paths"][path_key])
         names = ["books", "works", "authors", "genres", "book_authors_map", "interactions"]
         if config["data"]["split_strategy"] == "temporal_reviews":
             names.append("reviews")
-        missing = [name for name in names if not list((root / name).glob("*.parquet"))]
+        files = {name: sorted((root / name).glob("*.parquet")) for name in names}
+        missing = [name for name, parts in files.items() if not parts]
         if missing:
             raise FileNotFoundError(
-                f"Missing sample Parquet tables in {root}: {', '.join(missing)}. "
-                "Pull samples_data/ from the repository or run process/process_samples.py "
-                "on a machine that has the full raw dataset."
+                f"Missing processed Parquet tables in {root}: {', '.join(missing)}. "
+                f"Set paths.{path_key} to a complete Parquet table directory."
+            )
+        pointers = [
+            str(part.relative_to(root))
+            for parts in files.values()
+            for part in parts
+            if _is_lfs_pointer(part)
+        ]
+        if pointers:
+            raise FileNotFoundError(
+                f"Parquet data in {root} contains {len(pointers)} Git LFS pointer files "
+                f"(for example {pointers[0]}), not the actual tables. "
+                "Use a machine or cloud environment with the real Parquet files, "
+                f"then point paths.{path_key} to that directory."
             )
         return {name: root / name for name in names}
     raw_dir = Path(config["paths"]["raw"])
@@ -62,7 +84,7 @@ def _build_catalog(spark, paths: dict[str, Path], config: dict[str, Any]):
     from pyspark.sql import Window
     from pyspark.sql import functions as F
 
-    if config["data"]["source"] == "sample_parquet":
+    if config["data"]["source"] in PARQUET_SOURCES:
         from books_recommender.data.sample import catalog_sources
 
         books, works, authors, genres, book_map, raw_interactions = catalog_sources(spark, paths)
@@ -224,7 +246,7 @@ def _build_catalog(spark, paths: dict[str, Path], config: dict[str, Any]):
         F.col("edition_id").alias("canonical_edition_id"),
         (
             F.regexp_extract("url", r"goodreads\.com/book/show/(\d+)", 1)
-            if config["data"]["source"] == "sample_parquet"
+            if config["data"]["source"] in PARQUET_SOURCES
             else F.col("original_book_id")
         ).alias("original_book_id"),
         "title",
@@ -292,7 +314,7 @@ def _build_interactions(
     from pyspark.sql import Window
     from pyspark.sql import functions as F
 
-    if config["data"]["source"] == "sample_parquet":
+    if config["data"]["source"] in PARQUET_SOURCES:
         from books_recommender.data.sample import interaction_source
 
         interactions = interaction_source(spark, paths, edition_to_work, config)

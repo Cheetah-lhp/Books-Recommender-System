@@ -1,7 +1,7 @@
 mode: sample
 seed: 42
 paths:
-  samples: data/samples_data
+  parquet: data/samples_data
   processed: data/processed/demo
   artifacts: artifacts
   checkpoints: data/checkpoints/demo
@@ -11,7 +11,7 @@ spark:
   driver_memory: 2g
   shuffle_partitions: 8
 data:
-  source: sample_parquet
+  source: parquet_tables
   sample_users: 3000
   min_user_positives: 5
   split_strategy: per_user
