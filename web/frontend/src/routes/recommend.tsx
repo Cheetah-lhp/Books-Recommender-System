@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -21,6 +22,7 @@ import {
   type ShelfStatus,
 } from "@/lib/library";
 import { useRecommendationProfile, useSaveRecommendationProfile } from "@/lib/recommend";
+import { getForYou } from "@/lib/recommend.functions";
 import { cn } from "@/lib/utils";
 
 type Step = "genres" | "goal" | "rate";
@@ -110,6 +112,19 @@ function RecommendPage() {
   const { data: myReviews = [] } = useQuery(myReviewsQuery(user?.id ?? null));
   const { data: shelf = [] } = useQuery(userBooksQuery(user?.id ?? null));
 
+  // Warm the For You cache as soon as the user has rated enough books,
+  // so navigating to Discover does not wait on a cold model call.
+  const fetchForYou = useServerFn(getForYou);
+  const ratedCount = myReviews.length;
+  useEffect(() => {
+    if (!user || ratedCount < RATING_THRESHOLD) return;
+    void qc.prefetchQuery({
+      queryKey: ["for-you", user.id],
+      queryFn: () => fetchForYou({ data: undefined }),
+      staleTime: 60 * 1000,
+    });
+  }, [user, ratedCount, qc, fetchForYou]);
+
   const ratingByBook = useMemo(() => {
     const map = new Map<string, number>();
     for (const r of myReviews) map.set(r.book_id, r.rating);
@@ -125,7 +140,6 @@ function RecommendPage() {
     return map;
   }, [shelf]);
 
-  const ratedCount = myReviews.length;
   const remaining = Math.max(0, RATING_THRESHOLD - ratedCount);
 
   const toggleGenre = (name: string) => {

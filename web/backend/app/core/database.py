@@ -46,6 +46,8 @@ def _connect_mysql():
         cursorclass=pymysql.cursors.DictCursor,
         autocommit=True,
         connect_timeout=settings.MYSQL_POOL_TIMEOUT_SECONDS,
+        read_timeout=settings.MYSQL_POOL_TIMEOUT_SECONDS,
+        write_timeout=settings.MYSQL_POOL_TIMEOUT_SECONDS,
         **extra,
     )
 

@@ -5,6 +5,7 @@ import { BookOpen, Sparkles, UserCheck } from "lucide-react";
 import { AppShell } from "@/components/readora/AppShell";
 import { BookCover, SectionHeader } from "@/components/readora/BookCard";
 import { BookCarousel } from "@/components/readora/BookCarousel";
+import { NextInSession } from "@/components/readora/NextInSession";
 import { Rating } from "@/components/readora/Rating";
 import { Button } from "@/components/ui/button";
 import { bestsellersQuery, newReleasesQuery } from "@/features/books/queries";
@@ -104,6 +105,9 @@ function Index() {
           </div>
         </div>
       </section>
+
+      {/* Session hybrid (Co-visitation + SASRec); hidden until the session has >= 1 event */}
+      <NextInSession className="mt-6" />
 
       {/* Keep Browsing & Inspired by browsing history (auto-shown when >= 1 viewed book) */}
       {keepBrowsing.length > 0 ? (

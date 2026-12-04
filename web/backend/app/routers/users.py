@@ -1,13 +1,15 @@
+import logging
 from datetime import datetime
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.database import get_conn
 from app.core.deps import get_current_user
 import app.repositories.book_repo as book_repo
+from app.services.session_recommender import append_event as append_session_event
 from app.services.book_service import (
     build_fallback_formats,
     compute_deterministic_base_price,
@@ -26,6 +28,7 @@ from app.db.models import (
 )
 from app.db.session import get_db
 from app.schemas.auth import FeedbackIn, ProfileUpdate, RecommendationProfileIn
+from app.services.recommender import invalidate_user_recommendations
 
 router = APIRouter(prefix="/api/users", tags=["users"])
 
@@ -108,6 +111,7 @@ def put_rec_profile(
     else:
         row.reading_goal_yearly = max(1, min(500, int(body.reading_goal_yearly)))
     db.commit()
+    invalidate_user_recommendations(user.id)
     return {
         "genres": row.genres or [],
         "themes": row.themes or [],
@@ -143,6 +147,7 @@ def post_feedback(
         if not exists:
             db.add(NotInterestedBook(user_id=user.id, book_id=body.book_id))
     db.commit()
+    invalidate_user_recommendations(user.id)
     return {"ok": True}
 
 
@@ -304,6 +309,7 @@ def create_order(
     body: OrderCreateIn,
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    x_session_id: Annotated[Optional[str], Header(alias="X-Session-ID")] = None,
 ):
     address = body.shipping_address.strip()
     if not address:
@@ -336,6 +342,13 @@ def create_order(
     db.add(order)
     db.commit()
     db.refresh(order)
+    # Ordered `strong` events feed the session recommender; never fail checkout because of them.
+    try:
+        for bid in dict.fromkeys(b for b, *_ in resolved_items):
+            append_session_event(db, user.id, x_session_id, bid, "strong")
+    except Exception:
+        db.rollback()
+        logging.getLogger(__name__).exception("session strong-event append failed")
     books_map = _hydrate_books_map([item.book_id for item in order.items])
     return _serialize_order(order, books_map)
 

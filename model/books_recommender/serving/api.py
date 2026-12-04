@@ -6,13 +6,16 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+import logging
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from books_recommender.serving.runtime import DemoRecommender
+
+logger = logging.getLogger(__name__)
 
 BookIds = Annotated[list[str], Field(max_length=1000)]
 
@@ -49,6 +52,19 @@ class RecommendationRequest(BaseModel):
     # Optional web_id -> book_id_csv map from the catalog API caller (avoids
     # synchronous callback into FastAPI while a worker is blocked on /recommend).
     id_map: dict[str, str] = Field(default_factory=dict, max_length=2000)
+
+
+class SessionEventIn(BaseModel):
+    book_id: str = Field(max_length=32)
+    event_type: Literal["weak", "strong"] = "weak"
+
+
+class SessionRequest(BaseModel):
+    """Ordered events of ONE session; ``book_id`` is already in the book_id_csv namespace."""
+
+    events: list[SessionEventIn] = Field(default_factory=list, max_length=200)
+    exclude: BookIds = Field(default_factory=list)
+    limit: int = Field(default=40, ge=1, le=100)
 
 
 class CatalogResolver:
@@ -93,11 +109,27 @@ def create_app(
     *,
     engine=None,
     resolver=None,
+    session_engine=None,
+    session_bundle: Path | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         app.state.engine = engine or DemoRecommender(bundle)
         app.state.resolver = resolver or CatalogResolver(catalog_url)
+        app.state.session = session_engine
+        if app.state.session is None and session_bundle is not None:
+            try:
+                from books_recommender.serving.session_runtime import (
+                    SessionHybridRecommender,
+                    bundle_ready,
+                )
+
+                if bundle_ready(session_bundle):
+                    app.state.session = SessionHybridRecommender(session_bundle)
+                else:
+                    logger.warning("Session bundle not found at %s; /session/recommend disabled", session_bundle)
+            except Exception:  # never block the main recommender on the optional session model
+                logger.exception("Could not load session bundle from %s", session_bundle)
         yield
         app.state.resolver.close()
 
@@ -105,10 +137,27 @@ def create_app(
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "run_id": app.state.engine.manifest["run_id"]}
+        body = {"status": "ok", "run_id": app.state.engine.manifest["run_id"]}
+        session = getattr(app.state, "session", None)
+        body.update(session.health() if session is not None else {"session_ready": False})
+        return body
+
+    @app.post("/session/recommend")
+    def session_recommend(request: SessionRequest, authorization: str | None = Header(default=None)):
+        if api_key and not secrets.compare_digest(authorization or "", f"Bearer {api_key}"):
+            raise HTTPException(status_code=401, detail="Invalid model API key")
+        session = getattr(app.state, "session", None)
+        if session is None:
+            raise HTTPException(status_code=503, detail="Session model is not available")
+        return session.recommend(
+            [event.model_dump() for event in request.events],
+            limit=request.limit,
+            exclude_book_ids=request.exclude,
+        )
 
     @app.post("/recommend")
     def recommend(request: RecommendationRequest, authorization: str | None = Header(default=None)):
+        started = time.monotonic()
         if api_key and not secrets.compare_digest(authorization or "", f"Bearer {api_key}"):
             raise HTTPException(status_code=401, detail="Invalid model API key")
         payload = request.model_dump()
@@ -134,17 +183,42 @@ def create_app(
             except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
                 raise HTTPException(status_code=503, detail="Catalog ID lookup unavailable") from error
         limit = int(payload.pop("limit", 50) or 50)
-        return app.state.engine.recommend(payload, mapping, limit=limit)
+        result = app.state.engine.recommend(payload, mapping, limit=limit)
+        logger.info(
+            "recommend took %.1fms books=%d",
+            (time.monotonic() - started) * 1000.0,
+            len(result.get("books") or []),
+        )
+        return result
 
     return app
 
 
-def serve(run_dir: Path, host: str, port: int):
-    import uvicorn
+def _factory_app() -> FastAPI:
+    """Import-string entrypoint so uvicorn can run multiple workers.
 
-    app = create_app(
-        run_dir / "serving",
+    Each worker re-runs this factory and loads its own bundle copy; the
+    run dir travels via the environment (inherited across fork/spawn).
+    """
+    return create_app(
+        Path(os.environ["BOOKS_RECOMMENDER_RUN_DIR"]) / "serving",
         catalog_url=os.getenv("ML_CATALOG_URL", "http://127.0.0.1:8000"),
         api_key=os.getenv("ML_API_KEY") or None,
+        session_bundle=Path(os.getenv("SESSION_ASSETS_DIR", "/app/session_assets")),
     )
+
+
+def serve(run_dir: Path, host: str, port: int, workers: int = 2):
+    import uvicorn
+
+    if workers and workers > 1:
+        os.environ["BOOKS_RECOMMENDER_RUN_DIR"] = str(run_dir)
+        uvicorn.run(
+            "books_recommender.serving.api:_factory_app",
+            host=host,
+            port=port,
+            workers=workers,
+        )
+        return
+    app = _factory_app()
     uvicorn.run(app, host=host, port=port)

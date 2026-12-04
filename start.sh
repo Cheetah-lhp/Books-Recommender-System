@@ -256,6 +256,13 @@ echo "- Nginx (direct):       http://127.0.0.1:${NGINX_PORT}"
 echo "- Frontend (direct):    http://127.0.0.1:${DOCKER_FRONTEND_PORT} (container)"
 echo "- Backend:              http://127.0.0.1:${BACKEND_PORT}"
 echo "- API Docs:             http://127.0.0.1:${BACKEND_PORT}/docs"
+if command -v curl >/dev/null 2>&1; then
+    if curl --connect-timeout 2 -m 5 -fsS "http://127.0.0.1:${RECOMMENDER_PORT:-8001}/health" 2>/dev/null | grep -q '"session_ready": *true'; then
+        echo "- Session hybrid:       READY (Co-visitation + SASRec)"
+    else
+        echo "- Session hybrid:       chua co model/session_assets (hang 'Next in your session' se an)"
+    fi
+fi
 echo ""
 
 # Mo trinh duyet (uu tien 127.0.0.1 de tranh delay IPv6 ::1 tren mot so may Windows/WSL2)

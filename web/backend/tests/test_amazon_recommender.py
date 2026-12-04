@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.core.security import create_access_token, hash_password
-from app.db.models import Base, BookSimilarity, User
+from app.db.models import Base, User
 from app.db.session import get_db
 from app.main import app
 import app.routers.books as books_router
@@ -253,13 +253,6 @@ def api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     user1 = User(id="user-1", email="u1@example.com", password_hash=hash_password("pass1234"))
     user2 = User(id="user-2", email="u2@example.com", password_hash=hash_password("pass1234"))
     db.add_all([user1, user2])
-    db.add_all(
-        [
-            BookSimilarity(book_id=1, similar_book_id=4, score=0.95),
-            BookSimilarity(book_id=1, similar_book_id=5, score=0.88),
-            BookSimilarity(book_id=1, similar_book_id=2, score=0.82),
-        ]
-    )
     db.commit()
     db.close()
 

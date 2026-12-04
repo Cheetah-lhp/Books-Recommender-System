@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { BookOpen } from "lucide-react";
 
@@ -8,7 +8,7 @@ import { formatPrice, getDeterministicBasePrice } from "@/lib/ecommerce";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-export function BookCover({
+export const BookCover = memo(function BookCover({
   book,
   className,
 }: {
@@ -16,6 +16,7 @@ export function BookCover({
   className?: string | undefined;
 }) {
   const [hasError, setHasError] = useState(false);
+  useEffect(() => setHasError(false), [book.cover_url]);
   return (
     <div
       className={cn(
@@ -27,6 +28,9 @@ export function BookCover({
         <img
           src={book.cover_url}
           alt={book.title}
+          width={200}
+          height={300}
+          decoding="async"
           loading="lazy"
           referrerPolicy="no-referrer"
           onError={() => setHasError(true)}
@@ -39,9 +43,9 @@ export function BookCover({
       )}
     </div>
   );
-}
+});
 
-export function BookCard({
+export const BookCard = memo(function BookCard({
   book,
   className,
   formatBadge,
@@ -164,7 +168,7 @@ export function BookCard({
       </div>
     </div>
   );
-}
+});
 
 export function SectionHeader({
   title,

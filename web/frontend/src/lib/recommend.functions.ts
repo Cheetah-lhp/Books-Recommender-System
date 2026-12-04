@@ -17,7 +17,9 @@ export const getForYou = createServerFn({ method: "POST" })
   .handler(async () => {
     const res = await fetch(`${API_BASE}/api/recommendations/sections`, {
       headers: authHeaders(),
-      signal: AbortSignal.timeout(15_000),
+      // Backend serves stale cache instantly; only a true cold miss
+      // needs the full model path (its own timeout is 3s).
+      signal: AbortSignal.timeout(6_000),
     });
     if (!res.ok) return { sections: [], hasProfile: false };
     const json = (await res.json()) as {
@@ -33,27 +35,6 @@ export const getForYou = createServerFn({ method: "POST" })
     }));
     const hasProfile = sections.some((s) => s.key === "genre" || s.books.length > 0);
     return { sections, hasProfile };
-  });
-
-export const getWhyThisBook = createServerFn({ method: "POST" })
-  .middleware([requireLocalAuth])
-  .inputValidator((data: unknown) => z.object({ bookId: z.string().min(1) }).parse(data))
-  .handler(async ({ data }) => {
-    const res = await fetch(`${API_BASE}/api/recommendations/sections`, {
-      headers: authHeaders(),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) return { why: null as string | null };
-    const json = (await res.json()) as {
-      sections?: { books: Array<{ book?: { id?: string }; id?: string; why?: string }> }[];
-    };
-    for (const section of json.sections ?? []) {
-      for (const item of section.books ?? []) {
-        const id = String(item.book?.id ?? item.id ?? "");
-        if (id === data.bookId) return { why: item.why ?? null };
-      }
-    }
-    return { why: null as string | null };
   });
 
 const SearchInput = z.object({ query: z.string().min(2).max(300) });

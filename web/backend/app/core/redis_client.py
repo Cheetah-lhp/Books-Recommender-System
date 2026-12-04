@@ -1,33 +1,42 @@
 import json
 import logging
 import re
+import time
 from typing import Any, Optional
 
 from app.core.config import settings
 
 logger = logging.getLogger("brs.redis")
 _client = None
-_failed = False
+_failed_until = 0.0  # retry window instead of a permanent latch: a blip no longer kills caching forever
 _GLOB_RE = re.compile(r"([*?\[\]\\])")
+_RETRY_SECONDS = 30.0
+
+
+def _mark_failed() -> None:
+    global _failed_until
+    _failed_until = time.monotonic() + _RETRY_SECONDS
 
 
 def get_redis():
-    """Return Redis client or None when unavailable (graceful degrade)."""
-    global _client, _failed
-    if not settings.REDIS_ENABLED or _failed:
+    """Return Redis client or None when unavailable (graceful degrade, retries after 30s)."""
+    global _client
+    if not settings.REDIS_ENABLED or time.monotonic() < _failed_until:
         return None
     if _client is not None:
         return _client
     try:
         import redis
 
-        client = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True, socket_connect_timeout=1)
+        client = redis.Redis.from_url(
+            settings.REDIS_URL, decode_responses=True, socket_connect_timeout=1, socket_timeout=2
+        )
         client.ping()
         _client = client
         return _client
     except Exception as exc:
         logger.warning("Redis unavailable, caching disabled: %s", exc)
-        _failed = True
+        _mark_failed()
         return None
 
 
@@ -63,6 +72,69 @@ def cache_delete(*keys: str) -> int:
         return 0
     try:
         return int(client.delete(*keys))
+    except Exception:
+        return 0
+
+
+_SWR_MARKER = "__swr__"
+
+
+def cache_get_swr(key: str) -> Optional[tuple[Any, float]]:
+    """Return (payload, age_seconds) for an SWR envelope entry, else None.
+
+    Plain (pre-SWR) values are treated as a miss so old entries migrate
+    to the envelope on their next write instead of being served forever.
+    """
+    client = get_redis()
+    if not client:
+        return None
+    try:
+        raw = client.get(key)
+        if raw is None:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get(_SWR_MARKER) != 1:
+            return None
+        stored_at = float(data.get("stored_at") or 0.0)
+        return data.get("payload"), max(0.0, time.time() - stored_at)
+    except Exception:
+        return None
+
+
+def cache_set_swr(key: str, value: Any, ttl: int) -> bool:
+    client = get_redis()
+    if not client:
+        return False
+    try:
+        envelope = {_SWR_MARKER: 1, "stored_at": time.time(), "payload": value}
+        client.setex(key, ttl, json.dumps(envelope, default=str))
+        return True
+    except Exception:
+        return False
+
+
+def cache_version(key: str) -> int:
+    client = get_redis()
+    if not client:
+        return 0
+    try:
+        raw = client.get(key)
+        return int(raw or 0)
+    except Exception:
+        return 0
+
+
+def cache_bump_version(key: str) -> int:
+    """Bump a per-user version counter; stale keys are left to expire.
+
+    Bumping (instead of deleting) avoids the race where an in-flight
+    computation re-populates a just-invalidated key with old signals.
+    """
+    client = get_redis()
+    if not client:
+        return 0
+    try:
+        return int(client.incr(key))
     except Exception:
         return 0
 

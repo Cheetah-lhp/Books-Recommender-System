@@ -20,7 +20,9 @@ async function proxy(request: Request): Promise<Response> {
     const init: RequestInit = {
       method: request.method,
       headers,
-      signal: AbortSignal.timeout(15_000),
+      // Backend serves stale cache instantly; cold misses bound by its
+      // 3s model timeout, so 6s is a safe ceiling that fails fast.
+      signal: AbortSignal.timeout(6_000),
     };
     if (request.method !== "GET" && request.method !== "HEAD") {
       init.body = await request.text();

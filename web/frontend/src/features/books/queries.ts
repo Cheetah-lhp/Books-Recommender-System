@@ -57,6 +57,8 @@ export const allBooksQuery = queryOptions({
 export function bookQuery(id: string) {
   return queryOptions({
     queryKey: ["book", id],
+    staleTime: 5 * 60 * 1000,
+    refetchOnWindowFocus: false,
     queryFn: async () => {
       const book = await apiFetch<Record<string, unknown>>(`/books/${encodeURIComponent(id)}`);
       const categories = ((book["tags"] as string[]) ?? []).map((tag) => ({
@@ -71,6 +73,8 @@ export function bookQuery(id: string) {
 export function similarBooksQuery(bookId: string, preferredTags: string[] = []) {
   return queryOptions({
     queryKey: ["books", "similar", bookId, preferredTags],
+    staleTime: 3 * 60 * 1000,
+    refetchOnWindowFocus: false,
     queryFn: async (): Promise<Book[]> => {
       try {
         const params = new URLSearchParams({ limit: "8" });
@@ -262,6 +266,7 @@ export function amazonRecsQuery(
   return queryOptions({
     queryKey: ["books", "amazon-recs", bookId, alsoBoughtFilter, safeLimit],
     enabled: bookId.trim().length > 0,
+    refetchOnWindowFocus: false,
     queryFn: async (): Promise<AmazonRecsResponse> => {
       try {
         const params = new URLSearchParams({

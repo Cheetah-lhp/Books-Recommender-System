@@ -58,6 +58,10 @@ _FULL_BOOK_SELECT = """
     FROM books b
 """
 
+# List queries don't need description (LONGTEXT) for cards: smaller payload per row.
+_LIGHT_BOOK_SELECT = _FULL_BOOK_SELECT.replace("b.description AS description,", "'' AS description,")
+
+
 _LEGACY_BOOK_COLUMNS = """
     id, goodreads_id, title, author_name, description, cover_url,
     isbn, isbn13, published_year, pages, language, rating,
@@ -198,6 +202,15 @@ def _get_distinct_genres(conn, db_type: str) -> List[str]:
             cached = _DISTINCT_GENRES_CACHE.get(key)
         if cached is not None:
             return cached
+        try:
+            from app.core.redis_client import cache_get_json
+            rcached = cache_get_json(f"catalog:distinct_genres:{key}")
+            if isinstance(rcached, list) and rcached:
+                with _SCHEMA_CACHE_LOCK:
+                    _DISTINCT_GENRES_CACHE[key] = rcached
+                return rcached
+        except Exception:
+            pass
 
     with _cursor(conn) as cur:
         cur.execute("SELECT DISTINCT genres FROM genres")
@@ -210,6 +223,11 @@ def _get_distinct_genres(conn, db_type: str) -> List[str]:
     if key is not None and genres:
         with _SCHEMA_CACHE_LOCK:
             _DISTINCT_GENRES_CACHE[key] = genres
+        try:
+            from app.core.redis_client import cache_set_json
+            cache_set_json(f"catalog:distinct_genres:{key}", genres, 86400)
+        except Exception:
+            pass
     return genres
 
 
@@ -525,6 +543,7 @@ def _get_books_paginated_full(
     sort: str = "rating",
     author: Optional[str] = None,
     format: str = "all",
+    skip_total: bool = False,
 ) -> Tuple[int, List[Dict[str, Any]]]:
     params: List[Any] = []
     where_clauses: List[str] = []
@@ -588,15 +607,15 @@ def _get_books_paginated_full(
         where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
         sort_map = {
-            "rating": ("b.average_rating DESC, b.ratings_count DESC", "idx_books_avg_ratings"),
-            "ratings_count": ("b.ratings_count DESC, b.average_rating DESC", "idx_books_ratings_avg"),
-            "bestsellers": ("b.ratings_count DESC, b.average_rating DESC", "idx_books_ratings_avg"),
-            "trending": ("b.ratings_count DESC, b.average_rating DESC", "idx_books_ratings_avg"),
-            "title": ("b.title ASC", ""),
-            "published_year": ("b.publication_year DESC, b.ratings_count DESC", "idx_books_pub_year"),
-            "new_releases": ("b.publication_year DESC, b.ratings_count DESC", "idx_books_pub_year"),
+            "rating": ("b.average_rating DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_avg_ratings"),
+            "ratings_count": ("b.ratings_count DESC, b.average_rating DESC, b.book_id ASC", "idx_books_ratings_avg"),
+            "bestsellers": ("b.ratings_count DESC, b.average_rating DESC, b.book_id ASC", "idx_books_ratings_avg"),
+            "trending": ("b.ratings_count DESC, b.average_rating DESC, b.book_id ASC", "idx_books_ratings_avg"),
+            "title": ("b.title ASC, b.book_id ASC", ""),
+            "published_year": ("b.publication_year DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_pub_year"),
+            "new_releases": ("b.publication_year DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_pub_year"),
         }
-        order_sql, preferred_idx = sort_map.get(sort, ("b.average_rating DESC, b.ratings_count DESC", "idx_books_avg_ratings"))
+        order_sql, preferred_idx = sort_map.get(sort, ("b.average_rating DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_avg_ratings"))
 
         key = _conn_cache_key(conn, db_type)
         only_category = bool(
@@ -604,7 +623,9 @@ def _get_books_paginated_full(
         )
         no_filters = not where_clauses
 
-        if no_filters and key is not None:
+        if skip_total:
+            total = 0  # caller discards it (search); skip the expensive COUNT entirely
+        elif no_filters and key is not None:
             total = get_total_count(conn, db_type)
         elif only_category and key is not None:
             g_tuple = tuple(sorted(matched_genres))
@@ -639,7 +660,7 @@ def _get_books_paginated_full(
             and not (author and author.strip())
         )
         from_clause = f"FROM books b FORCE INDEX ({preferred_idx})" if use_force_idx else "FROM books b"
-        select_head = _FULL_BOOK_SELECT.replace("FROM books b", from_clause)
+        select_head = _LIGHT_BOOK_SELECT.replace("FROM books b", from_clause)
 
         query_sql = _prepare_sql(
             f"""
@@ -720,7 +741,7 @@ def search_books(conn, db_type: str, q: str, limit: int) -> List[Dict[str, Any]]
     # Tim kiem sach theo ten hoac tac gia
     if _is_full_schema(conn, db_type):
         _, rows = _get_books_paginated_full(
-            conn, db_type, limit=limit, offset=0, q=q, sort="ratings_count"
+            conn, db_type, limit=limit, offset=0, q=q, sort="ratings_count", skip_total=True
         )
         return rows
 
@@ -736,6 +757,23 @@ def search_books(conn, db_type: str, q: str, limit: int) -> List[Dict[str, Any]]
             db_type,
         )
         cur.execute(sql, [f"%{q}%", f"%{q}%", limit])
+        return [_normalize_row(r) for r in cur.fetchall()]
+
+
+def get_id_map(conn, db_type: str, ids: List[int]) -> List[Dict[str, Any]]:
+    """Light id->goodreads_id map in ONE query (no author/genre hydration).
+
+    Hot path for the ML clients: callers only need the mapping, not full books.
+    """
+    ids = [int(i) for i in ids if i is not None]
+    if not ids:
+        return []
+    placeholders = ", ".join(["%s"] * len(ids))
+    with _cursor(conn) as cur:
+        if _is_full_schema(conn, db_type):
+            cur.execute(_prepare_sql(f"SELECT book_id AS id, book_id AS goodreads_id FROM books WHERE book_id IN ({placeholders})", db_type), ids)
+        else:
+            cur.execute(_prepare_sql(f"SELECT id, goodreads_id FROM books WHERE id IN ({placeholders})", db_type), ids)
         return [_normalize_row(r) for r in cur.fetchall()]
 
 
@@ -955,8 +993,8 @@ def _get_similar_books_full(
                     _add_candidate(bid)
 
         # 2. Ung vien theo tung genre su dung idx_genres_genre_votes (genres, votes)
-        per_genre_cap = max(limit * 8, 60)
-        for gname in all_target_genres[:6]:
+        per_genre_cap = max(limit * 3, 40)
+        for gname in all_target_genres[:4]:
             cur.execute(
                 _prepare_sql(
                     "SELECT book_id FROM genres WHERE genres = %s AND votes > 0 ORDER BY votes DESC LIMIT %s",
@@ -983,7 +1021,7 @@ def _get_similar_books_full(
         if not candidate_ids:
             return []
 
-        capped_ids = candidate_ids[:300]
+        capped_ids = candidate_ids[: max(limit * 3, 60)]
         ph = ", ".join(["%s"] * len(capped_ids))
         cur.execute(
             _prepare_sql(f"{_FULL_BOOK_SELECT} WHERE b.book_id IN ({ph})", db_type),
@@ -1181,25 +1219,55 @@ def get_popular_authors(conn, db_type: str, limit: int = 12) -> List[Dict[str, A
                 cur.execute(sql_any, [fetch_limit])
                 author_rows = [_normalize_row(r) for r in cur.fetchall()]
 
+            # Batch: fetch every author's books in ONE JOIN query, group in Python.
+            author_ids = [
+                str(ar.get("author_id") or "").strip()
+                for ar in author_rows
+                if str(ar.get("author_id") or "").strip() and str(ar.get("author_name") or "").strip()
+            ]
+            by_author: dict[str, list] = {aid: [] for aid in author_ids}
+            if author_ids:
+                a_ph = ", ".join(["%s"] * len(author_ids))
+                book_sql = _prepare_sql(
+                    """SELECT b.book_id AS id, b.book_id AS goodreads_id, b.title AS title, "
+                    "NULL AS author_name, b.description AS description, b.image_url AS cover_url, "
+                    "b.isbn AS isbn, b.isbn13 AS isbn13, b.publication_year AS published_year, "
+                    "b.num_pages AS pages, b.language_code AS language, b.average_rating AS rating, "
+                    "b.ratings_count AS ratings_count, b.publisher AS publisher, NULL AS tags, "
+                    "NULL AS trending_rank, NULL AS price "
+                    "FROM books b JOIN book_authors_map bam ON bam.book_id = b.book_id "
+                    "WHERE bam.author_id IN (" + a_ph + ") "
+                    "ORDER BY bam.author_id, b.ratings_count DESC, b.average_rating DESC""",
+                    db_type,
+                )
+                cur.execute(book_sql, author_ids)
+                all_rows = _hydrate_full_books(cur, db_type, cur.fetchall())
+                aid_of_book: dict[int, list[str]] = {}
+                cur.execute(
+                    _prepare_sql(
+                        "SELECT book_id, author_id FROM book_authors_map WHERE author_id IN (" + a_ph + ")",
+                        db_type,
+                    ),
+                    author_ids,
+                )
+                for link in cur.fetchall():
+                    bid = _row_val(link, "book_id", 0)
+                    aid = str(_row_val(link, "author_id", 1) or "").strip()
+                    if bid is not None and aid:
+                        aid_of_book.setdefault(int(bid), []).append(aid)
+                for row in all_rows:
+                    bid = row.get("id")
+                    if bid is None:
+                        continue
+                    for aid in aid_of_book.get(int(bid), []):
+                        if aid in by_author and len(by_author[aid]) < 4:
+                            by_author[aid].append(row)
             for ar in author_rows:
                 aid = str(ar.get("author_id") or "").strip()
                 aname = str(ar.get("author_name") or "").strip()
                 if not aid or not aname:
                     continue
-                cur.execute(
-                    _prepare_sql(
-                        f"""
-                        {_FULL_BOOK_SELECT}
-                        JOIN book_authors_map bam ON bam.book_id = b.book_id
-                        WHERE bam.author_id = %s
-                        ORDER BY b.ratings_count DESC, b.average_rating DESC
-                        LIMIT 4
-                        """,
-                        db_type,
-                    ),
-                    [aid],
-                )
-                sample_books = _hydrate_full_books(cur, db_type, cur.fetchall())
+                sample_books = by_author.get(aid, [])
                 items.append(
                     {
                         "author_name": aname,

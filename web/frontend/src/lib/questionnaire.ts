@@ -58,12 +58,17 @@ export function storeAnswers(answers: Answers) {
 }
 
 export async function fetchQuestionnaireRecommendations(answers: Answers, userId: string | null): Promise<Book[]> {
-  const res = await fetch("/api/recommendations", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...answers, userId }),
-  });
-  if (!res.ok) return [];
-  const json = (await res.json()) as { books?: Book[] };
-  return json.books ?? [];
+  try {
+    const res = await fetch("/api/recommendations", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...answers, userId }),
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as { books?: Book[] };
+    return json.books ?? [];
+  } catch {
+    return [];
+  }
 }

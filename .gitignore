@@ -18,3 +18,7 @@ Analysis.ipynb
 .cursor/
 data/raw_data/
 data/data_v1/
+# session hybrid: generated dataset, model bundle and kaggle work dirs
+data/processed/
+model/session_assets/
+kaggle/

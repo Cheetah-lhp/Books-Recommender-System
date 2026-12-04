@@ -18,7 +18,7 @@ services:
     environment:
       - RUNNING_IN_DOCKER=1
       - PORT=8000
-      - WEB_CONCURRENCY=${WEB_CONCURRENCY:-2}
+      - WEB_CONCURRENCY=${WEB_CONCURRENCY:-4}
       - DB_HOST=${DB_HOST:?Dat DB_HOST trong .env (MySQL cloud)}
       - DB_PORT=${DB_PORT:-3306}
       - DB_USER=${DB_USER:-root}
@@ -39,6 +39,9 @@ services:
       - ML_RECOMMENDER_URL=${ML_RECOMMENDER_URL:-http://recommender:8001}
       - ML_API_KEY=${ML_API_KEY:-}
       - ML_RECOMMEND_TIMEOUT_SECONDS=${ML_RECOMMEND_TIMEOUT_SECONDS:-3}
+      # must equal the model bundle's session_gap_hours (see model/session_assets/manifest.json)
+      - SESSION_GAP_HOURS=${SESSION_GAP_HOURS:-168}
+      - ML_SESSION_TIMEOUT_SECONDS=${ML_SESSION_TIMEOUT_SECONDS:-2.5}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:
@@ -62,13 +65,23 @@ services:
     build:
       context: .
       dockerfile: model/Dockerfile
+      args:
+        # CPU torch for the session hybrid; set INSTALL_SESSION=0 to build a slimmer image
+        INSTALL_SESSION: ${INSTALL_SESSION:-1}
     environment:
       - ML_CATALOG_URL=http://backend:8000
       - ML_API_KEY=${ML_API_KEY:-}
+      - SESSION_ASSETS_DIR=/app/session_assets
+      - MODEL_WORKERS=${MODEL_WORKERS:-2}
+      - OMP_NUM_THREADS=1
+      - MKL_NUM_THREADS=1
+      - OPENBLAS_NUM_THREADS=1
     ports:
       - "${RECOMMENDER_PORT:-8001}:8001"
     volumes:
       - ./model/demo_assets:/app/demo_assets:ro
+      # produced by `python -m books_recommender.session.export`; absent => session row stays hidden
+      - ./model/session_assets:/app/session_assets:ro
       - recommender_artifacts:/app/artifacts
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
@@ -136,29 +149,6 @@ services:
       - ./data/samples_data:/app/samples_data:ro
       - ./data:/app/data
       - recommender_artifacts:/app/artifacts
-
-  similarity-worker:
-    build:
-      context: ./web/backend
-      dockerfile: Dockerfile
-    profiles:
-      - ml
-    environment:
-      - RUNNING_IN_DOCKER=1
-      - DB_HOST=${DB_HOST:?Dat DB_HOST trong .env (MySQL cloud)}
-      - DB_PORT=${DB_PORT:-3306}
-      - DB_USER=${DB_USER:-root}
-      - DB_PASSWORD=${DB_PASSWORD:?Dat DB_PASSWORD trong .env}
-      - DB_NAME=${WEB_DB_NAME:-goodreads_web}
-      - DB_SSL_MODE=${DB_SSL_MODE:-}
-      - DB_SSL_CA=${DB_SSL_CA_DOCKER:-}
-      - DB_ALLOW_SQLITE_FALLBACK=${DB_ALLOW_SQLITE_FALLBACK:-false}
-    command: ["python", "scripts/compute_similarities.py", "--limit", "5000", "--top-k", "12"]
-    volumes:
-      - ./certs:/app/certs:ro
-    depends_on:
-      backend:
-        condition: service_healthy
 
   pyspark-etl:
     build: process/
