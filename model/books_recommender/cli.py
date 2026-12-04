@@ -9,6 +9,7 @@ from books_recommender.artifacts import load_run, resolve_run
 from books_recommender.config import find_repo_root, load_config
 from books_recommender.data.prepare import prepare_dataset, validate_raw_files
 from books_recommender.evaluation.evaluator import evaluate_run
+from books_recommender.evaluation.hybrid_tuning import cache_candidates, tune_hybrid
 from books_recommender.recommend import recommend
 from books_recommender.spark import create_spark
 from books_recommender.training import train_models
@@ -41,6 +42,19 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument(
         "--max-users", type=int, help="Deterministically evaluate only N test users (smoke run)"
     )
+
+    cache = subparsers.add_parser("cache-candidates", help="Cache model candidates offline")
+    cache.add_argument("--run-id", required=True)
+    cache.add_argument("--artifacts", default="artifacts")
+    cache.add_argument("--cache-dir", required=True)
+    cache.add_argument("--split", choices=("validation", "test"), default="validation")
+    cache.add_argument("--max-users", type=int, default=500)
+    cache.add_argument("--source", choices=("popularity", "als", "content"), required=True)
+
+    tune = subparsers.add_parser("tune-hybrid", help="Compare hybrid weights on cached validation")
+    tune.add_argument("--run-id", required=True)
+    tune.add_argument("--artifacts", default="artifacts")
+    tune.add_argument("--cache-dir", required=True)
 
     recommend_parser = subparsers.add_parser("recommend", help="Generate top-N recommendations")
     recommend_parser.add_argument("--run-id", required=True)
@@ -107,6 +121,30 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"run_id": identifier, "status": "trained"}, indent=2))
         elif args.command == "evaluate":
             print(json.dumps(evaluate_run(spark, config, run_dir), indent=2, ensure_ascii=False))
+        elif args.command == "cache-candidates":
+            print(
+                json.dumps(
+                    cache_candidates(
+                        spark,
+                        config,
+                        run_dir,
+                        Path(args.cache_dir),
+                        split=args.split,
+                        max_users=args.max_users,
+                        source=args.source,
+                    ),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        elif args.command == "tune-hybrid":
+            print(
+                json.dumps(
+                    tune_hybrid(spark, config, run_dir, Path(args.cache_dir)),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
         elif args.command == "recommend":
             if args.top_k <= 0:
                 raise ValueError("top-k must be positive")

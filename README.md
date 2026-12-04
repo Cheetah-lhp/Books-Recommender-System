@@ -36,24 +36,52 @@ tham số. Nếu Input chỉ có Git LFS pointer, để `DATA_ROOT = ""` và đ�
 `FETCH_FULL_LFS = True` để tải riêng sáu bảng cần thiết lên Kaggle (~1,94 GiB;
 tính vào hạn mức GitHub LFS của repo).
 
-Ở chế độ full, mỗi lần chạy cell train chỉ huấn luyện một mô hình. Chạy lại cell
-cho tới khi không còn mô hình nào; notebook bỏ item-item trong lượt full vì bước
-ghép cặp sách dễ vượt RAM và disk Kaggle. Mỗi mô hình chạy trong một tiến trình
-Spark riêng. Manifest ghi `completed_models`; nếu bị ngắt trong cùng phiên,
-chạy lại cell để bỏ qua các mô hình đã hoàn tất. Artifacts full nằm ở
-`/kaggle/working/books-results/artifacts/`. Sau mỗi mô hình, chọn **Save Version →
-Quick Save** và bật lưu output files. Để tiếp tục ở phiên Kaggle mới, gắn output
-đã lưu làm Input, đặt `RESUME_RUN_ID` và `RESUME_ARTIFACTS_FROM` tới thư mục run
-artifact; sau đó cần chạy lại `prepare` vì dữ liệu tạm không được giữ qua phiên.
+Ở chế độ full, notebook có bốn cell train theo thứ tự Popularity → ALS → Content
+→ Hybrid. Chọn **Save Version → Save & Run All** để Kaggle chạy toàn bộ các cell
+trong một phiên độc lập; khi phiên bản chạy thành công, model artifacts và báo
+cáo trong `/kaggle/working/books-results/` sẽ có ở Output để gắn làm Input cho
+notebook khác. Full bỏ item-item vì bước ghép cặp sách dễ vượt RAM và disk Kaggle.
+Mỗi mô hình chạy trong một tiến trình Spark riêng; notebook kiểm tra disk định
+kỳ và dọn thư mục Spark temp sau khi tiến trình dừng. Nếu chạy tương tác từng
+cell, sau mỗi mô hình chọn **Save Version → Quick Save** và bật **save output
+files** để lưu checkpoint. Manifest ghi `completed_models`; chạy lại cell sẽ bỏ
+qua mô hình đã xong. Để tiếp tục ở phiên Kaggle mới, gắn output đã lưu làm Input,
+đặt `RESUME_RUN_ID` và `RESUME_ARTIFACTS_FROM` tới thư mục run artifact; sau đó
+cần chạy lại `prepare` vì dữ liệu tạm không được giữ qua phiên. Một phiên bản
+Save & Run All bị lỗi không bảo đảm giữ được checkpoint trung gian.
 ALS full dùng 64 user blocks và 64 item blocks thay vì mặc định 10 của Spark để
 giảm kích thước mỗi block khi tạo mô hình; đây là biện pháp giảm nguy cơ tràn
 Java heap, không bảo đảm Kaggle đủ tài nguyên để train toàn bộ 206 triệu tương tác.
-Kaggle chỉ lưu tối đa 20 GiB output, nên kiểm tra kích thước artifact notebook in
-ra trước khi lưu phiên bản.
+Kaggle chỉ lưu tối đa 20 GiB output; notebook dừng trước mốc 18 GiB output hoặc
+khi disk còn dưới 5 GiB. Đây là ngưỡng phòng ngừa, không bảo đảm train full sẽ
+vừa RAM, disk và thời gian phiên Kaggle.
 
 Notebook mặc định đánh giá thử 20 người dùng; đặt
 `EVAL_MAX_USERS = None` khi muốn đánh giá toàn tập và đã chuẩn bị đủ thời gian,
 tài nguyên. Báo cáo được lưu dưới `/kaggle/working/books-results/reports/`.
+
+## Tuning Hybrid trên validation
+
+Mở [notebook tuning Kaggle](notebooks/kaggle_hybrid_tuning.ipynb), gắn Output của
+lượt full đã train vào Input rồi chọn **Save & Run All**. Notebook mặc định dùng
+run `kaggle-full-20261204T002229Z` và 500 người dùng validation; có thể đổi
+`RESUME_RUN_ID` và `VALIDATION_USERS` trong cell tham số. Trước khi chạy trên
+Kaggle, nhánh `demo-ete` được notebook clone phải chứa các lệnh CLI tuning mới.
+
+Notebook chạy lại `prepare` vì dữ liệu processed trong `/kaggle/temp` không được
+lưu qua phiên. Nó khôi phục model artifacts, lần lượt lưu ứng viên Popularity,
+ALS và Content thành Parquet trong `/kaggle/working/books-results/tuning/`, rồi
+thử năm bộ trọng số Hybrid trên **validation**. Không có bước train hoặc đánh
+giá test. Mỗi nguồn ứng viên là một cell riêng; khi chạy tương tác có thể Quick
+Save với **save output files** sau từng nguồn. Ở phiên mới, gắn Output đã lưu
+vào Input; notebook tự khôi phục các bảng ứng viên đã hoàn tất và bỏ qua chúng.
+Chỉ gắn một Output chứa run này để notebook tìm đúng thư mục artifacts.
+
+`validation_report.json` chứa candidate recall, baseline Popularity và chỉ số
+cho từng bộ trọng số. `selected_hybrid.json` chứa bộ được chọn theo NDCG@10,
+sau đó Recall@10/20. Đây là kết quả thử nghiệm; notebook không sửa config của
+run đã train hoặc tự áp dụng trọng số vào web. Bước tiếp theo là kiểm tra trên
+test và cập nhật cấu hình inference sau khi chọn bộ trọng số.
 
 ## Đánh giá offline
 
