@@ -8,6 +8,7 @@ import type {
   BookFormatFilter,
   BookPage,
   BookSortOption,
+  LanguageOption,
   PopularAuthor,
 } from "./types";
 import { normalizeBook } from "./api";
@@ -89,6 +90,20 @@ export function similarBooksQuery(bookId: string, preferredTags: string[] = []) 
   });
 }
 
+export function availableLanguagesQuery(minBooks = 20) {
+  return queryOptions({
+    queryKey: ["books", "languages", minBooks],
+    queryFn: async (): Promise<LanguageOption[]> => {
+      try {
+        return await apiFetch<LanguageOption[]>(`/books/languages?min_books=${minBooks}`);
+      } catch {
+        return [{ code: "en", label: "English", count: 0 }];
+      }
+    },
+    staleTime: 10 * 60 * 1000,
+  });
+}
+
 export function booksFilteredPageQuery(opts: {
   page?: number | undefined;
   limit?: number | undefined;
@@ -98,6 +113,7 @@ export function booksFilteredPageQuery(opts: {
   author?: string | undefined;
   q?: string | undefined;
   minRating?: number | undefined;
+  language?: string | undefined;
 } = {}) {
   const page = Math.max(1, opts.page ?? 1);
   const limit = Math.min(100, Math.max(1, opts.limit ?? 24));
@@ -105,7 +121,7 @@ export function booksFilteredPageQuery(opts: {
   const sort = opts.sort ?? "rating";
 
   return queryOptions({
-    queryKey: ["books", "filtered", page, limit, format, sort, opts.category, opts.author, opts.q, opts.minRating],
+    queryKey: ["books", "filtered", page, limit, format, sort, opts.category, opts.author, opts.q, opts.minRating, opts.language],
     queryFn: async (): Promise<BookPage> => {
       const params = new URLSearchParams({
         page: String(page),
@@ -117,6 +133,7 @@ export function booksFilteredPageQuery(opts: {
       if (opts.author) params.set("author", opts.author);
       if (opts.q) params.set("q", opts.q);
       if (opts.minRating != null) params.set("min_rating", String(opts.minRating));
+      if (opts.language) params.append("language", opts.language);
 
       const result = await apiFetch<{
         data?: Record<string, unknown>[];

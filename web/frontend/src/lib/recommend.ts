@@ -206,6 +206,7 @@ export function useSaveRecommendationProfile(userId: string | null) {
           reading_frequency: patch.reading_frequency ?? null,
           preferred_book_length: patch.preferred_book_length ?? null,
           favorite_books: patch.favorite_books ?? [],
+          preferred_languages: patch.preferred_languages ?? [],
           reading_goal_yearly: patch.reading_goal_yearly ?? null,
         }),
       });
@@ -218,13 +219,22 @@ export function useSaveRecommendationProfile(userId: string | null) {
   });
 }
 
-export function useForYou(userId: string | null) {
+export function useForYou(userId: string | null, temporaryLanguages: string[] = []) {
   const fetchForYou = useServerFn(getForYou);
+  const browserLanguage =
+    typeof navigator !== "undefined"
+      ? navigator.languages?.join(",") || navigator.language || undefined
+      : undefined;
   return useQuery({
-    queryKey: ["for-you", userId],
+    queryKey: ["for-you", userId, temporaryLanguages],
     enabled: Boolean(userId),
     queryFn: async (): Promise<{ sections: RecommendationSection[]; hasProfile: boolean }> => {
-      return (await fetchForYou({ data: undefined })) as {
+      return (await fetchForYou({
+        data: {
+          languages: temporaryLanguages.length ? temporaryLanguages : undefined,
+          browserLanguage,
+        },
+      })) as {
         sections: RecommendationSection[];
         hasProfile: boolean;
       };

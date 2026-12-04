@@ -7,16 +7,33 @@ import { requireLocalAuth } from "@/lib/local-auth-middleware";
 const API_BASE =
   process.env["API_BASE"] || process.env["VITE_API_URL"] || "http://127.0.0.1:8000";
 
-function authHeaders(): HeadersInit {
+function authHeaders(browserLanguage?: string): HeadersInit {
   const auth = getRequestHeader("authorization");
-  return auth ? { Authorization: auth, "content-type": "application/json" } : { "content-type": "application/json" };
+  const acceptLang = browserLanguage || getRequestHeader("accept-language");
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (auth) headers["Authorization"] = auth;
+  if (acceptLang) headers["Accept-Language"] = acceptLang;
+  return headers;
 }
+
+const ForYouInput = z
+  .object({
+    languages: z.array(z.string()).optional(),
+    browserLanguage: z.string().optional(),
+  })
+  .optional();
 
 export const getForYou = createServerFn({ method: "POST" })
   .middleware([requireLocalAuth])
-  .handler(async () => {
-    const res = await fetch(`${API_BASE}/api/recommendations/sections`, {
-      headers: authHeaders(),
+  .inputValidator((data: unknown) => ForYouInput.parse(data))
+  .handler(async ({ data }) => {
+    const params = new URLSearchParams();
+    for (const lang of data?.languages ?? []) {
+      if (lang.trim()) params.append("language", lang.trim());
+    }
+    const qs = params.toString();
+    const res = await fetch(`${API_BASE}/api/recommendations/sections${qs ? `?${qs}` : ""}`, {
+      headers: authHeaders(data?.browserLanguage),
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) return { sections: [], hasProfile: false };

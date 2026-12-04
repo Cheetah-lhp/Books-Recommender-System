@@ -9,6 +9,7 @@ import { BookCarousel } from "@/components/readora/BookCarousel";
 import { Rating } from "@/components/readora/Rating";
 import { Button } from "@/components/ui/button";
 import {
+  availableLanguagesQuery,
   bestsellersQuery,
   booksFilteredPageQuery,
   newReleasesQuery,
@@ -41,15 +42,20 @@ function DiscoverPage() {
   const { t } = useI18n();
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(48);
+  const [tempLanguage, setTempLanguage] = useState<string>("");
   const allBooksRef = useRef<HTMLElement>(null);
 
   const { user } = useAuth();
   const { data: profile } = useRecommendationProfile(user?.id ?? null);
+  const { data: availableLanguages = [] } = useQuery(availableLanguagesQuery());
   const { data: myReviews = [] } = useQuery(myReviewsQuery(user?.id ?? null));
   const ratedCount = myReviews.length;
   const coldStart = Boolean(user) && ratedCount < RATING_THRESHOLD;
   const ready = Boolean(user) && ratedCount >= RATING_THRESHOLD;
-  const { data: forYou } = useForYou(ready ? user?.id ?? null : null);
+  const { data: forYou } = useForYou(
+    ready ? user?.id ?? null : null,
+    tempLanguage ? [tempLanguage] : [],
+  );
 
   const { data: browsingHistory } = useBrowsingHistory(12);
   const { data: newReleases = [], isLoading: newReleasesLoading } = useQuery(
@@ -65,7 +71,13 @@ function DiscoverPage() {
     isLoading: booksLoading,
     isFetching: booksFetching,
   } = useQuery({
-    ...booksFilteredPageQuery({ page, limit: pageSize, format: "all", sort: "rating" }),
+    ...booksFilteredPageQuery({
+      page,
+      limit: pageSize,
+      format: "all",
+      sort: "rating",
+      language: tempLanguage || undefined,
+    }),
     placeholderData: keepPreviousData,
   });
   const all = bookPage?.books ?? [];
@@ -138,16 +150,43 @@ function DiscoverPage() {
 
       {ready && forYou?.sections?.length ? (
         <div className="mb-10 space-y-8">
-          <div>
-            <h1 className="font-display text-2xl font-extrabold text-foreground sm:text-3xl">
-              {t("discover.recsTitle")}
-            </h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {t("discover.recsSub")}{" "}
-              <Link to="/recommend" className="font-medium text-gold underline-offset-2 hover:underline">
-                {t("discover.improve")}
-              </Link>
-            </p>
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <h1 className="font-display text-2xl font-extrabold text-foreground sm:text-3xl">
+                {t("discover.recsTitle")}
+              </h1>
+              <p className="mt-1 text-sm text-muted-foreground">
+                {t("discover.recsSub")}{" "}
+                <Link to="/recommend" className="font-medium text-gold underline-offset-2 hover:underline">
+                  {t("discover.improve")}
+                </Link>
+              </p>
+            </div>
+            {availableLanguages.length > 1 ? (
+              <label className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+                Language (this session)
+                <select
+                  value={tempLanguage}
+                  onChange={(e) => {
+                    setTempLanguage(e.target.value);
+                    setPage(1);
+                  }}
+                  className="h-9 rounded-full border border-border bg-background px-3 text-xs font-semibold text-foreground"
+                  aria-label="Temporary reading language filter"
+                >
+                  <option value="">
+                    {profile?.preferred_languages?.length
+                      ? `Saved (${profile.preferred_languages.join(", ").toUpperCase()})`
+                      : "Auto (default)"}
+                  </option>
+                  {availableLanguages.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
           </div>
           {forYou.sections.map((section) => (
             <BookCarousel

@@ -61,6 +61,12 @@ class CategoryItem(BaseModel):
     count: int
 
 
+class LanguageOption(BaseModel):
+    code: str
+    label: str
+    count: int
+
+
 class StatsResponse(BaseModel):
     total_books: int
     total_category_tags: int

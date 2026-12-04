@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.database import get_conn
 from app.core.deps import get_current_user
+from app.core.languages import normalize_language_list
 import app.repositories.book_repo as book_repo
 from app.services.book_service import (
     build_fallback_formats,
@@ -83,6 +84,7 @@ def get_rec_profile(user: Annotated[User, Depends(get_current_user)], db: Annota
         "reading_frequency": row.reading_frequency,
         "preferred_book_length": row.preferred_book_length,
         "favorite_books": row.favorite_books or [],
+        "preferred_languages": normalize_language_list(getattr(row, "preferred_languages", None) or []),
         "reading_goal_yearly": row.reading_goal_yearly,
     }
 
@@ -103,6 +105,7 @@ def put_rec_profile(
     row.reading_frequency = body.reading_frequency
     row.preferred_book_length = body.preferred_book_length
     row.favorite_books = body.favorite_books
+    row.preferred_languages = normalize_language_list(body.preferred_languages)
     if body.reading_goal_yearly is None:
         row.reading_goal_yearly = None
     else:
@@ -115,6 +118,7 @@ def put_rec_profile(
         "reading_frequency": row.reading_frequency,
         "preferred_book_length": row.preferred_book_length,
         "favorite_books": row.favorite_books or [],
+        "preferred_languages": normalize_language_list(getattr(row, "preferred_languages", None) or []),
         "reading_goal_yearly": row.reading_goal_yearly,
     }
 

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
+from typing import Any
+
+from books_recommender.data.languages import normalize_language_code, normalize_language_list
 
 
 def precision_at_k(recommended: Iterable[int], relevant: set[int], k: int) -> float:
@@ -42,6 +45,88 @@ def reciprocal_rank(recommended: Iterable[int], relevant: set[int], k: int) -> f
         if item in relevant:
             return 1.0 / rank
     return 0.0
+
+
+def wrong_language_rate(
+    recommended_languages: Iterable[str | None], allowed_languages: Iterable[str]
+) -> float:
+    allowed = set(normalize_language_list(allowed_languages))
+    recs = list(recommended_languages)
+    if not recs or not allowed:
+        return 0.0
+    mismatches = sum(
+        (normalize_language_code(lang) not in allowed) for lang in recs
+    )
+    return mismatches / len(recs)
+
+
+def fulfillment_rate(user_result_counts: Iterable[int], k: int) -> float:
+    counts = list(user_result_counts)
+    if not counts or k <= 0:
+        return 0.0
+    return sum(int(c) >= int(k) for c in counts) / len(counts)
+
+
+def language_evaluation_summary(
+    user_cases: Iterable[dict[str, Any]], k: int
+) -> dict[str, float]:
+    """Compute wrong_language_rate@k, language_match_rate@k, fulfillment_rate@k & per-language slices."""
+    cases = list(user_cases)
+    if not cases or k <= 0:
+        return {
+            f"wrong_language_rate@{k}": 0.0,
+            f"language_match_rate@{k}": 0.0,
+            f"fulfillment_rate@{k}": 0.0,
+        }
+
+    total_recs = 0
+    total_wrong = 0
+    fulfilled = 0
+    per_lang_stats: dict[str, dict[str, int]] = {}
+
+    for case in cases:
+        allowed = normalize_language_list(case.get("allowed_languages"))
+        allowed_set = set(allowed)
+        recs = list(case.get("recommended_languages") or [])[:k]
+        if len(recs) >= k:
+            fulfilled += 1
+        case_wrong = 0
+        if allowed_set and recs:
+            case_wrong = sum(
+                (normalize_language_code(lang) not in allowed_set) for lang in recs
+            )
+            total_recs += len(recs)
+            total_wrong += case_wrong
+
+        slice_lang = normalize_language_code(case.get("primary_language")) or (
+            allowed[0] if len(allowed) == 1 else None
+        )
+        if slice_lang:
+            bucket = per_lang_stats.setdefault(
+                slice_lang, {"users": 0, "fulfilled": 0, "recs": 0, "wrong": 0}
+            )
+            bucket["users"] += 1
+            if len(recs) >= k:
+                bucket["fulfilled"] += 1
+            if allowed_set and recs:
+                bucket["recs"] += len(recs)
+                bucket["wrong"] += case_wrong
+
+    wrong_rate = (total_wrong / total_recs) if total_recs else 0.0
+    summary: dict[str, float] = {
+        f"wrong_language_rate@{k}": float(wrong_rate),
+        f"language_match_rate@{k}": float(1.0 - wrong_rate) if total_recs else 0.0,
+        f"fulfillment_rate@{k}": float(fulfilled / len(cases)),
+    }
+    for lang, stats in sorted(per_lang_stats.items()):
+        users_n = stats["users"]
+        recs_n = stats["recs"]
+        lang_wrong = (stats["wrong"] / recs_n) if recs_n else 0.0
+        summary[f"language/{lang}/fulfillment_rate@{k}"] = (
+            float(stats["fulfilled"] / users_n) if users_n else 0.0
+        )
+        summary[f"language/{lang}/wrong_language_rate@{k}"] = float(lang_wrong)
+    return summary
 
 
 def spark_ranking_metrics(predictions, truth, ks: list[int]) -> dict[str, float]:
@@ -166,3 +251,104 @@ def catalog_metrics(predictions, train, books, k: int) -> dict[str, float]:
         f"novelty@{k}": float(novelty_row["novelty"] or 0.0),
         f"genre_diversity@{k}": float(diversity_row["diversity"] or 0.0),
     }
+
+
+def spark_language_metrics(predictions, truth, train, books, k: int) -> dict[str, float]:
+    from pyspark.sql import functions as F
+
+    k_int = int(k)
+    top = predictions.filter(F.col("rank") <= k_int).select("user_id", "item_idx")
+    users = truth.select("user_id").distinct()
+    user_count = users.count()
+    if user_count == 0:
+        return {
+            f"fulfillment_rate@{k_int}": 0.0,
+            f"language_match_rate@{k_int}": 0.0,
+            f"wrong_language_rate@{k_int}": 0.0,
+        }
+
+    rec_counts = (
+        users.join(top.groupBy("user_id").agg(F.count(F.lit(1)).alias("cnt")), "user_id", "left")
+        .fillna(0, subset=["cnt"])
+    )
+    fulfilled_users = rec_counts.filter(F.col("cnt") >= k_int).count()
+    fulfillment = float(fulfilled_users / user_count)
+
+    book_langs = books.select(
+        "item_idx",
+        F.lower(F.trim(F.coalesce(F.col("language_code"), F.lit("unknown")))).alias("lang"),
+    ).filter(~F.col("lang").isin("", "unknown", "und", "mul"))
+
+    user_hist_langs = (
+        train.select("user_id", "item_idx")
+        .join(book_langs, "item_idx", "inner")
+        .groupBy("user_id")
+        .agg(F.collect_set("lang").alias("hist_langs"))
+    )
+    truth_langs = (
+        truth.select("user_id", "item_idx")
+        .join(book_langs, "item_idx", "inner")
+        .groupBy("user_id")
+        .agg(F.collect_set("lang").alias("truth_langs"))
+    )
+    user_allowed_langs = (
+        users.join(user_hist_langs, "user_id", "left")
+        .join(truth_langs, "user_id", "left")
+        .withColumn(
+            "allowed_langs",
+            F.when(
+                F.size(F.coalesce(F.col("hist_langs"), F.array().cast("array<string>"))) > 0,
+                F.col("hist_langs"),
+            ).otherwise(F.coalesce(F.col("truth_langs"), F.array().cast("array<string>"))),
+        )
+        .select("user_id", "allowed_langs")
+    )
+
+    checked = (
+        top.join(book_langs, "item_idx", "left")
+        .join(user_allowed_langs, "user_id", "left")
+        .filter(F.size(F.coalesce(F.col("allowed_langs"), F.array().cast("array<string>"))) > 0)
+        .withColumn(
+            "matched",
+            F.when(
+                F.col("lang").isNotNull() & F.array_contains(F.col("allowed_langs"), F.col("lang")),
+                F.lit(1),
+            ).otherwise(F.lit(0)),
+        )
+    )
+    agg = checked.agg(
+        F.count(F.lit(1)).alias("total"),
+        F.sum("matched").alias("matched"),
+    ).first()
+    total_checked = int(agg["total"] or 0)
+    matched_checked = int(agg["matched"] or 0)
+    match_rate = float(matched_checked / total_checked) if total_checked else 0.0
+
+    results: dict[str, float] = {
+        f"fulfillment_rate@{k_int}": fulfillment,
+        f"language_match_rate@{k_int}": match_rate,
+        f"wrong_language_rate@{k_int}": float(1.0 - match_rate) if total_checked else 0.0,
+    }
+
+    primary_truth_lang = (
+        truth.select("user_id", "item_idx")
+        .join(book_langs, "item_idx", "inner")
+        .groupBy("user_id")
+        .agg(F.first("lang").alias("primary_lang"))
+    )
+    per_lang_rows = (
+        rec_counts.join(primary_truth_lang, "user_id", "inner")
+        .groupBy("primary_lang")
+        .agg(
+            F.count(F.lit(1)).alias("users"),
+            F.sum(F.when(F.col("cnt") >= k_int, F.lit(1)).otherwise(F.lit(0))).alias("fulfilled"),
+        )
+        .filter(F.col("users") >= 10)
+        .collect()
+    )
+    for row in per_lang_rows:
+        code = row["primary_lang"]
+        results[f"language/{code}/fulfillment_rate@{k_int}"] = float(
+            row["fulfilled"] / row["users"]
+        )
+    return results

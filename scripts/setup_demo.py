@@ -39,6 +39,9 @@ def package_bundle(root: Path) -> dict:
         if not parts:
             raise FileNotFoundError(f"Missing serving table: {table}")
         files.extend(parts)
+    work_langs_dir = source / "work_languages"
+    if work_langs_dir.exists():
+        files.extend(sorted(work_langs_dir.glob("*.parquet")))
     archive_path = destination / ARCHIVE_NAME
     if archive_path.exists():
         raise FileExistsError(f"Bundle already exists: {archive_path}")

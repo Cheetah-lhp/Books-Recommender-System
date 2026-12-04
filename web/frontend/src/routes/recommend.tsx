@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/lib/auth";
 import { myReviewsQuery } from "@/features/reviews/queries";
+import { availableLanguagesQuery } from "@/features/books/queries";
 import { READORA_CATEGORY_DEFS } from "@/lib/categories";
 import { booksByCategoryQuery, userBooksQuery } from "@/lib/data";
 import {
@@ -67,8 +68,10 @@ function RecommendPage() {
 
   const [step, setStep] = useState<Step>(search.step ?? "genres");
   const [genres, setGenres] = useState<string[]>([]);
+  const [languages, setLanguages] = useState<string[]>([]);
   const [goal, setGoal] = useState<string>("12");
   const [activeGenre, setActiveGenre] = useState<string>("");
+  const { data: availableLanguages = [] } = useQuery(availableLanguagesQuery());
 
   useEffect(() => {
     if (search.step) {
@@ -87,6 +90,9 @@ function RecommendPage() {
     if (profile.genres?.length) {
       setGenres(profile.genres);
       setActiveGenre((prev) => prev || profile.genres[0]!);
+    }
+    if (profile.preferred_languages?.length) {
+      setLanguages(profile.preferred_languages);
     }
     if (profile.reading_goal_yearly) setGoal(String(profile.reading_goal_yearly));
   }, [profile]);
@@ -136,6 +142,10 @@ function RecommendPage() {
     });
   };
 
+  const toggleLanguage = (code: string) => {
+    setLanguages((prev) => (prev.includes(code) ? prev.filter((l) => l !== code) : [...prev, code]));
+  };
+
   const persistGenres = async () => {
     if (!user) {
       void navigate({ to: "/login", search: { next: "/recommend" } });
@@ -153,6 +163,7 @@ function RecommendPage() {
         reading_frequency: profile?.reading_frequency ?? null,
         preferred_book_length: profile?.preferred_book_length ?? null,
         favorite_books: profile?.favorite_books ?? [],
+        preferred_languages: languages,
         reading_goal_yearly: profile?.reading_goal_yearly ?? null,
       });
     } catch {
@@ -176,6 +187,7 @@ function RecommendPage() {
         reading_frequency: profile?.reading_frequency ?? null,
         preferred_book_length: profile?.preferred_book_length ?? null,
         favorite_books: profile?.favorite_books ?? [],
+        preferred_languages: languages,
         reading_goal_yearly: yearly,
       });
     } catch {
@@ -277,6 +289,40 @@ function RecommendPage() {
               );
             })}
           </div>
+          {availableLanguages.length > 0 ? (
+            <div className="mt-6 border-t border-border pt-5">
+              <p className="mb-3 text-sm font-semibold text-foreground">
+                Preferred reading languages <span className="font-normal text-muted-foreground">(optional — leave blank to auto-detect)</span>
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {availableLanguages.map((lang) => {
+                  const selected = languages.includes(lang.code);
+                  return (
+                    <label
+                      key={lang.code}
+                      className={cn(
+                        "flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors",
+                        selected
+                          ? "border-primary bg-primary/10 font-semibold text-foreground"
+                          : "border-border bg-background hover:border-gold",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        className="accent-[var(--primary)]"
+                        checked={selected}
+                        onChange={() => toggleLanguage(lang.code)}
+                      />
+                      <span>{lang.label}</span>
+                      {lang.count > 0 ? (
+                        <span className="text-[11px] text-muted-foreground">({lang.count.toLocaleString()})</span>
+                      ) : null}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
           <div className="mt-6 flex justify-center">
             <Button
               className="rounded-full bg-primary px-8 text-primary-foreground"

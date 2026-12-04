@@ -5,6 +5,13 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.core.languages import (
+    language_label,
+    language_variants,
+    normalize_language_code,
+    normalize_language_list,
+)
+
 
 @contextmanager
 def _cursor(conn):
@@ -27,6 +34,7 @@ _GENRE_FILTER_COUNT_CACHE: Dict[Tuple[str, str, str, Tuple[str, ...]], Tuple[flo
 _TOTAL_COUNT_CACHE: Dict[Tuple[str, str, str], Tuple[float, int]] = {}
 _STATS_CACHE: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
 _POPULAR_AUTHORS_CACHE: Dict[Tuple[str, str, str], Tuple[float, List[Dict[str, Any]]]] = {}
+_LANGUAGES_SUMMARY_CACHE: Dict[Tuple[str, str, str, int], Tuple[float, List[Dict[str, Any]]]] = {}
 _MYSQL_CATALOG_CACHE_TTL = 600.0
 
 _EN_STOPWORDS = {
@@ -152,9 +160,149 @@ def _build_format_where(
     norm = (fmt or "all").strip().lower()
     if norm in ("", "all"):
         return None, []
+
+
+def _build_language_where(
+    languages: Optional[List[str]], col_expr: str
+) -> Tuple[Optional[str], List[Any]]:
+    norm_langs = normalize_language_list(languages)
+    if not norm_langs:
+        return None, []
+    exact_values: List[str] = []
+    like_clauses: List[str] = []
+    params: List[Any] = []
+    expr = f"LOWER(TRIM(COALESCE({col_expr}, '')))"
+    for code in norm_langs:
+        for variant in language_variants(code):
+            if variant not in exact_values:
+                exact_values.append(variant)
+        like_clauses.append(f"{expr} LIKE %s")
+        params.append(f"{code}-%")
+    parts: List[str] = []
+    all_params: List[Any] = []
+    if exact_values:
+        ph = ", ".join(["%s"] * len(exact_values))
+        parts.append(f"{expr} IN ({ph})")
+        all_params.extend(exact_values)
+    parts.extend(like_clauses)
+    all_params.extend(params)
+    return "(" + " OR ".join(parts) + ")", all_params
+
+
+def get_available_languages(
+    conn, db_type: str, min_books: int = 20
+) -> List[Dict[str, Any]]:
+    """Return languages with enough books in the catalog, sorted by book count descending."""
+    threshold = max(1, int(min_books))
+    key = _conn_cache_key(conn, db_type)
+    cache_key = (*key, threshold) if key is not None else None
+    if cache_key is not None:
+        with _TTL_CACHE_LOCK:
+            hit = _LANGUAGES_SUMMARY_CACHE.get(cache_key)
+        if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
+            return hit[1]
+
+    is_full = _is_full_schema(conn, db_type)
+    col = "language_code" if is_full else "language"
+    counts: Dict[str, int] = {}
+    with _cursor(conn) as cur:
+        cur.execute(f"SELECT {col} AS lang, COUNT(*) AS cnt FROM books GROUP BY {col}")
+        for r in cur.fetchall():
+            code = normalize_language_code(_row_val(r, "lang", 0))
+            cnt = int(_row_val(r, "cnt", 1) or 0)
+            if code and cnt > 0:
+                counts[code] = counts.get(code, 0) + cnt
+
+    sorted_langs = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    filtered = [
+        {"code": code, "label": language_label(code), "count": cnt}
+        for code, cnt in sorted_langs
+        if cnt >= threshold
+    ]
+    if not filtered and sorted_langs:
+        if "en" in counts:
+            filtered = [{"code": "en", "label": language_label("en"), "count": counts["en"]}]
+        else:
+            top_code, top_cnt = sorted_langs[0]
+            filtered = [{"code": top_code, "label": language_label(top_code), "count": top_cnt}]
+
+    if cache_key is not None and filtered:
+        with _TTL_CACHE_LOCK:
+            _LANGUAGES_SUMMARY_CACHE[cache_key] = (time.monotonic(), filtered)
+    return filtered
     has_format, has_is_ebook = _get_books_format_columns(conn, db_type)
     if not has_format and not has_is_ebook:
         return None, []
+
+
+def _build_language_where(
+    languages: Optional[List[str]], col_expr: str
+) -> Tuple[Optional[str], List[Any]]:
+    norm_langs = normalize_language_list(languages)
+    if not norm_langs:
+        return None, []
+    exact_values: List[str] = []
+    like_clauses: List[str] = []
+    params: List[Any] = []
+    expr = f"LOWER(TRIM(COALESCE({col_expr}, '')))"
+    for code in norm_langs:
+        for variant in language_variants(code):
+            if variant not in exact_values:
+                exact_values.append(variant)
+        like_clauses.append(f"{expr} LIKE %s")
+        params.append(f"{code}-%")
+    parts: List[str] = []
+    all_params: List[Any] = []
+    if exact_values:
+        ph = ", ".join(["%s"] * len(exact_values))
+        parts.append(f"{expr} IN ({ph})")
+        all_params.extend(exact_values)
+    parts.extend(like_clauses)
+    all_params.extend(params)
+    return "(" + " OR ".join(parts) + ")", all_params
+
+
+def get_available_languages(
+    conn, db_type: str, min_books: int = 20
+) -> List[Dict[str, Any]]:
+    """Return languages with enough books in the catalog, sorted by book count descending."""
+    threshold = max(1, int(min_books))
+    key = _conn_cache_key(conn, db_type)
+    cache_key = (*key, threshold) if key is not None else None
+    if cache_key is not None:
+        with _TTL_CACHE_LOCK:
+            hit = _LANGUAGES_SUMMARY_CACHE.get(cache_key)
+        if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
+            return hit[1]
+
+    is_full = _is_full_schema(conn, db_type)
+    col = "language_code" if is_full else "language"
+    counts: Dict[str, int] = {}
+    with _cursor(conn) as cur:
+        cur.execute(f"SELECT {col} AS lang, COUNT(*) AS cnt FROM books GROUP BY {col}")
+        for r in cur.fetchall():
+            code = normalize_language_code(_row_val(r, "lang", 0))
+            cnt = int(_row_val(r, "cnt", 1) or 0)
+            if code and cnt > 0:
+                counts[code] = counts.get(code, 0) + cnt
+
+    sorted_langs = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    filtered = [
+        {"code": code, "label": language_label(code), "count": cnt}
+        for code, cnt in sorted_langs
+        if cnt >= threshold
+    ]
+    if not filtered and sorted_langs:
+        if "en" in counts:
+            filtered = [{"code": "en", "label": language_label("en"), "count": counts["en"]}]
+        else:
+            top_code, top_cnt = sorted_langs[0]
+            filtered = [{"code": top_code, "label": language_label(top_code), "count": top_cnt}]
+
+    if cache_key is not None and filtered:
+        with _TTL_CACHE_LOCK:
+            _LANGUAGES_SUMMARY_CACHE[cache_key] = (time.monotonic(), filtered)
+    return filtered
 
     col_fmt = f"{alias}format" if alias else "format"
     col_ebook = f"{alias}is_ebook" if alias else "is_ebook"
@@ -175,6 +323,76 @@ def _build_format_where(
         if has_format:
             return f"LOWER(COALESCE({col_fmt}, '')) LIKE %s", ["%audio%"]
         return None, []
+
+
+def _build_language_where(
+    languages: Optional[List[str]], col_expr: str
+) -> Tuple[Optional[str], List[Any]]:
+    norm_langs = normalize_language_list(languages)
+    if not norm_langs:
+        return None, []
+    exact_values: List[str] = []
+    like_clauses: List[str] = []
+    params: List[Any] = []
+    expr = f"LOWER(TRIM(COALESCE({col_expr}, '')))"
+    for code in norm_langs:
+        for variant in language_variants(code):
+            if variant not in exact_values:
+                exact_values.append(variant)
+        like_clauses.append(f"{expr} LIKE %s")
+        params.append(f"{code}-%")
+    parts: List[str] = []
+    all_params: List[Any] = []
+    if exact_values:
+        ph = ", ".join(["%s"] * len(exact_values))
+        parts.append(f"{expr} IN ({ph})")
+        all_params.extend(exact_values)
+    parts.extend(like_clauses)
+    all_params.extend(params)
+    return "(" + " OR ".join(parts) + ")", all_params
+
+
+def get_available_languages(
+    conn, db_type: str, min_books: int = 20
+) -> List[Dict[str, Any]]:
+    """Return languages with enough books in the catalog, sorted by book count descending."""
+    threshold = max(1, int(min_books))
+    key = _conn_cache_key(conn, db_type)
+    cache_key = (*key, threshold) if key is not None else None
+    if cache_key is not None:
+        with _TTL_CACHE_LOCK:
+            hit = _LANGUAGES_SUMMARY_CACHE.get(cache_key)
+        if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
+            return hit[1]
+
+    is_full = _is_full_schema(conn, db_type)
+    col = "language_code" if is_full else "language"
+    counts: Dict[str, int] = {}
+    with _cursor(conn) as cur:
+        cur.execute(f"SELECT {col} AS lang, COUNT(*) AS cnt FROM books GROUP BY {col}")
+        for r in cur.fetchall():
+            code = normalize_language_code(_row_val(r, "lang", 0))
+            cnt = int(_row_val(r, "cnt", 1) or 0)
+            if code and cnt > 0:
+                counts[code] = counts.get(code, 0) + cnt
+
+    sorted_langs = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    filtered = [
+        {"code": code, "label": language_label(code), "count": cnt}
+        for code, cnt in sorted_langs
+        if cnt >= threshold
+    ]
+    if not filtered and sorted_langs:
+        if "en" in counts:
+            filtered = [{"code": "en", "label": language_label("en"), "count": counts["en"]}]
+        else:
+            top_code, top_cnt = sorted_langs[0]
+            filtered = [{"code": top_code, "label": language_label(top_code), "count": top_cnt}]
+
+    if cache_key is not None and filtered:
+        with _TTL_CACHE_LOCK:
+            _LANGUAGES_SUMMARY_CACHE[cache_key] = (time.monotonic(), filtered)
+    return filtered
     if norm == "print":
         parts = []
         params = []
@@ -189,6 +407,76 @@ def _build_format_where(
             params.extend(["%ebook%", "%kindle%", "%audio%"])
         return "(" + " AND ".join(parts) + ")", params
     return None, []
+
+
+def _build_language_where(
+    languages: Optional[List[str]], col_expr: str
+) -> Tuple[Optional[str], List[Any]]:
+    norm_langs = normalize_language_list(languages)
+    if not norm_langs:
+        return None, []
+    exact_values: List[str] = []
+    like_clauses: List[str] = []
+    params: List[Any] = []
+    expr = f"LOWER(TRIM(COALESCE({col_expr}, '')))"
+    for code in norm_langs:
+        for variant in language_variants(code):
+            if variant not in exact_values:
+                exact_values.append(variant)
+        like_clauses.append(f"{expr} LIKE %s")
+        params.append(f"{code}-%")
+    parts: List[str] = []
+    all_params: List[Any] = []
+    if exact_values:
+        ph = ", ".join(["%s"] * len(exact_values))
+        parts.append(f"{expr} IN ({ph})")
+        all_params.extend(exact_values)
+    parts.extend(like_clauses)
+    all_params.extend(params)
+    return "(" + " OR ".join(parts) + ")", all_params
+
+
+def get_available_languages(
+    conn, db_type: str, min_books: int = 20
+) -> List[Dict[str, Any]]:
+    """Return languages with enough books in the catalog, sorted by book count descending."""
+    threshold = max(1, int(min_books))
+    key = _conn_cache_key(conn, db_type)
+    cache_key = (*key, threshold) if key is not None else None
+    if cache_key is not None:
+        with _TTL_CACHE_LOCK:
+            hit = _LANGUAGES_SUMMARY_CACHE.get(cache_key)
+        if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
+            return hit[1]
+
+    is_full = _is_full_schema(conn, db_type)
+    col = "language_code" if is_full else "language"
+    counts: Dict[str, int] = {}
+    with _cursor(conn) as cur:
+        cur.execute(f"SELECT {col} AS lang, COUNT(*) AS cnt FROM books GROUP BY {col}")
+        for r in cur.fetchall():
+            code = normalize_language_code(_row_val(r, "lang", 0))
+            cnt = int(_row_val(r, "cnt", 1) or 0)
+            if code and cnt > 0:
+                counts[code] = counts.get(code, 0) + cnt
+
+    sorted_langs = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    filtered = [
+        {"code": code, "label": language_label(code), "count": cnt}
+        for code, cnt in sorted_langs
+        if cnt >= threshold
+    ]
+    if not filtered and sorted_langs:
+        if "en" in counts:
+            filtered = [{"code": "en", "label": language_label("en"), "count": counts["en"]}]
+        else:
+            top_code, top_cnt = sorted_langs[0]
+            filtered = [{"code": top_code, "label": language_label(top_code), "count": top_cnt}]
+
+    if cache_key is not None and filtered:
+        with _TTL_CACHE_LOCK:
+            _LANGUAGES_SUMMARY_CACHE[cache_key] = (time.monotonic(), filtered)
+    return filtered
 
 
 def _get_distinct_genres(conn, db_type: str) -> List[str]:
@@ -429,11 +717,13 @@ def get_books_paginated(
     sort: str = "rating",
     author: Optional[str] = None,
     format: str = "all",
+    language: Optional[List[str]] = None,
 ) -> Tuple[int, List[Dict[str, Any]]]:
     if _is_full_schema(conn, db_type):
         return _get_books_paginated_full(
             conn, db_type, limit, offset, q=q, category=category,
             min_rating=min_rating, sort=sort, author=author, format=format,
+            language=language,
         )
 
     # Truy van danh sach sach co loc va phan trang (schema legacy)
@@ -480,6 +770,11 @@ def get_books_paginated(
         where_clauses.append(format_clause)
         params.extend(format_params)
 
+    lang_clause, lang_params = _build_language_where(language, "language")
+    if lang_clause:
+        where_clauses.append(lang_clause)
+        params.extend(lang_params)
+
     where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
     sort_map = {
@@ -525,6 +820,7 @@ def _get_books_paginated_full(
     sort: str = "rating",
     author: Optional[str] = None,
     format: str = "all",
+    language: Optional[List[str]] = None,
 ) -> Tuple[int, List[Dict[str, Any]]]:
     params: List[Any] = []
     where_clauses: List[str] = []
@@ -584,6 +880,11 @@ def _get_books_paginated_full(
         if format_clause:
             where_clauses.append(format_clause)
             params.extend(format_params)
+
+        lang_clause, lang_params = _build_language_where(language, "b.language_code")
+        if lang_clause:
+            where_clauses.append(lang_clause)
+            params.extend(lang_params)
 
         where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 

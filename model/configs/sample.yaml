@@ -70,3 +70,7 @@ models:
 evaluation:
   ks: [5, 10, 20]
   split: test
+language:
+  history_boost: 0.20
+  browser_boost: 0.10
+  min_books: 20

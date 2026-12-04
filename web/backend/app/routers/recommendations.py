@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.deps import get_current_user, get_optional_user
+from app.core.languages import normalize_language_list, parse_accept_language
 from app.core.redis_client import cache_get_json, cache_header, cache_set_json
 from app.db.models import User
 from app.db.session import get_db
@@ -27,6 +28,8 @@ class Answers(BaseModel):
     frequency: Optional[str] = None
     length: Optional[str] = None
     favorite_books: list[str] = []
+    preferred_languages: list[str] = []
+    temporary_languages: list[str] = []
     categories: list[str] = []
     reading_mood: Optional[str] = None
     preferred_book_length: Optional[str] = None
@@ -53,18 +56,30 @@ def get_recommendations(
     response: Response,
     db: Annotated[Session, Depends(get_db)],
     user: Annotated[User, Depends(get_current_user)],
+    language: Optional[List[str]] = Query(default=None),
 ):
     client = request.client.host if request.client else "unknown"
     if not _rate_limit(f"rec:{client}", settings.RATE_LIMIT_RECOMMEND_PER_MIN):
         return {"books": []}
 
-    key = _cache_key(user.id, {"mode": "get"})
+    temp_langs = normalize_language_list(language)
+    browser_langs = parse_accept_language(request.headers.get("accept-language"))
+    key = _cache_key(
+        user.id,
+        {"mode": "get", "temporary_languages": temp_langs, "browser_languages": browser_langs},
+    )
     cached = cache_get_json(key)
     response.headers["X-Cache"] = cache_header(cached is not None)
     if cached is not None:
         return cached
 
-    books = recommend(db, user_id=user.id, limit=12)
+    books = recommend(
+        db,
+        user_id=user.id,
+        limit=12,
+        temporary_languages=temp_langs,
+        browser_languages=browser_langs,
+    )
     payload = {"books": books}
     cache_set_json(key, payload, settings.RECOMMENDATION_CACHE_TTL_SECONDS)
     return payload
@@ -82,14 +97,22 @@ def post_recommendations(
     if not _rate_limit(f"rec:{client}", settings.RATE_LIMIT_RECOMMEND_PER_MIN):
         return {"books": []}
 
+    browser_langs = parse_accept_language(request.headers.get("accept-language"))
     answers = body.model_dump()
+    answers["browser_languages"] = browser_langs
     key = _cache_key(user.id, answers)
     cached = cache_get_json(key)
     response.headers["X-Cache"] = cache_header(cached is not None)
     if cached is not None:
         return cached
 
-    books = recommend(db, user_id=user.id, answers=answers, limit=12)
+    books = recommend(
+        db,
+        user_id=user.id,
+        answers=answers,
+        limit=12,
+        browser_languages=browser_langs,
+    )
     payload = {"books": books}
     cache_set_json(key, payload, settings.RECOMMENDATION_CACHE_TTL_SECONDS)
     return payload
@@ -97,10 +120,19 @@ def post_recommendations(
 
 @router.get("/sections")
 def get_sections(
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     user: Annotated[User, Depends(get_current_user)],
+    language: Optional[List[str]] = Query(default=None),
 ):
-    return {"sections": build_sections(db, user.id)}
+    return {
+        "sections": build_sections(
+            db,
+            user.id,
+            temporary_languages=normalize_language_list(language),
+            browser_languages=parse_accept_language(request.headers.get("accept-language")),
+        )
+    }
 
 
 class BookViewEventIn(BaseModel):

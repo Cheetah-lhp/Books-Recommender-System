@@ -11,6 +11,7 @@ from app.schemas.book import (
     AmazonRecsResponse,
     BatchBookRequest,
     Book,
+    LanguageOption,
     PaginatedBooks,
     PopularAuthor,
     PopularAuthorsResponse,
@@ -36,6 +37,7 @@ def list_books(
     author: Optional[str] = Query(default=None, min_length=1, max_length=200),
     min_rating: Optional[float] = None,
     format: Literal["all", "print", "ebook", "audiobook"] = "all",
+    language: Optional[List[str]] = Query(default=None),
     sort: Literal[
         "rating",
         "ratings_count",
@@ -51,7 +53,8 @@ def list_books(
     db_type, conn = get_conn()
     try:
         total, rows = repo.get_books_paginated(
-            conn, db_type, limit, offset, q, category, min_rating, sort, author=author, format=format
+            conn, db_type, limit, offset, q, category, min_rating, sort, author=author, format=format,
+            language=language,
         )
     finally:
         conn.close()
@@ -146,6 +149,17 @@ def popular_authors(limit: int = Query(12, ge=1, le=50)):
             )
         )
     return PopularAuthorsResponse(items=items)
+
+
+@router.get("/languages", response_model=List[LanguageOption])
+def available_languages(min_books: int = Query(20, ge=1, le=10000)):
+    """Return catalog languages that have at least `min_books` books."""
+    db_type, conn = get_conn()
+    try:
+        items = repo.get_available_languages(conn, db_type, min_books=min_books)
+    finally:
+        conn.close()
+    return [LanguageOption(**item) for item in items]
 
 
 @router.get("/{book_id}", response_model=Book)

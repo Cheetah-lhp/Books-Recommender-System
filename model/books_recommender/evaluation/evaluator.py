@@ -4,7 +4,11 @@ from pathlib import Path
 from typing import Any
 
 from books_recommender.artifacts import update_manifest, write_json
-from books_recommender.evaluation.metrics import catalog_metrics, spark_ranking_metrics
+from books_recommender.evaluation.metrics import (
+    catalog_metrics,
+    spark_language_metrics,
+    spark_ranking_metrics,
+)
 from books_recommender.models.als import als_candidates, load_als
 from books_recommender.models.content import content_candidates
 from books_recommender.models.hybrid import exclude_seen_and_rank, hybrid_candidates
@@ -164,6 +168,7 @@ def evaluate_run(spark, config: dict[str, Any], run_dir: Path) -> dict[str, Any]
         frame.write.mode("overwrite").parquet(str(prediction_dir / name))
         metrics = spark_ranking_metrics(frame, truth, ks)
         metrics.update(catalog_metrics(frame, train, books, max_k))
+        metrics.update(spark_language_metrics(frame, truth, train, books, max_k))
         metrics.update(_slice_recall(frame, truth, train, max_k))
         if name == "hybrid":
             candidate_hits = (

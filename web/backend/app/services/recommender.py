@@ -10,6 +10,7 @@ from typing import Any, Optional
 from sqlalchemy.orm import Session
 
 from app.core.database import get_conn
+from app.core.languages import normalize_language_code, normalize_language_list
 from app.db.models import (
     NotInterestedBook,
     RecommendationFeedback,
@@ -32,6 +33,9 @@ class Signals:
     frequency: Optional[str] = None
     length: Optional[str] = None
     favorite_book_ids: list[str] = field(default_factory=list)
+    preferred_languages: list[str] = field(default_factory=list)
+    temporary_languages: list[str] = field(default_factory=list)
+    browser_languages: list[str] = field(default_factory=list)
     shelves: list[dict[str, str]] = field(default_factory=list)
     ratings: list[dict[str, Any]] = field(default_factory=list)
     positive_book_ids: list[str] = field(default_factory=list)
@@ -70,6 +74,7 @@ def collect_signals(db: Session, user_id: str) -> Signals:
         frequency=profile.reading_frequency if profile else None,
         length=profile.preferred_book_length if profile else None,
         favorite_book_ids=[str(x) for x in (profile.favorite_books or [])] if profile else [],
+        preferred_languages=normalize_language_list(getattr(profile, "preferred_languages", None) or []) if profile else [],
         shelves=[{"book_id": str(s.book_id), "status": s.status} for s in shelves],
         ratings=[{"book_id": str(r.book_id), "rating": float(r.rating or 0), "body": r.body} for r in reviews],
         positive_book_ids=positive,
@@ -87,6 +92,11 @@ def signals_from_answers(answers: dict[str, Any]) -> Signals:
         frequency=answers.get("frequency") or answers.get("reading_frequency"),
         length=answers.get("length") or answers.get("preferred_book_length"),
         favorite_book_ids=[str(x) for x in (answers.get("favorite_books") or [])],
+        preferred_languages=normalize_language_list(
+            answers.get("preferred_languages") or answers.get("languages") or []
+        ),
+        temporary_languages=normalize_language_list(answers.get("temporary_languages") or []),
+        browser_languages=normalize_language_list(answers.get("browser_languages") or []),
     )
 
 
@@ -129,6 +139,7 @@ def _payload_from_signals(signals: Signals, user_id: Optional[str], limit: int) 
         "preferences": {
             "genres": signals.genres,
             "favorite_books": signals.favorite_book_ids,
+            "languages": signals.preferred_languages,
         },
         "history": signals.shelves,
         "ratings": [{"book_id": r["book_id"], "rating": r["rating"]} for r in signals.ratings],
@@ -138,6 +149,8 @@ def _payload_from_signals(signals: Signals, user_id: Optional[str], limit: int) 
             "hidden": signals.hidden,
         },
         "candidates": [],
+        "temporary_languages": signals.temporary_languages,
+        "browser_languages": signals.browser_languages,
         "limit": limit,
         "id_map": _resolve_id_map(web_ids),
     }
@@ -199,19 +212,78 @@ def _hydrate_model_books(model_books: list[dict[str, Any]], id_namespace: str) -
     return hydrated
 
 
+def _history_language_distribution(signals: Signals) -> dict[str, float]:
+    positive_ids: dict[int, float] = {}
+    for bid in [*signals.favorite_book_ids, *signals.liked_book_ids]:
+        if str(bid).isdecimal():
+            positive_ids[int(bid)] = max(positive_ids.get(int(bid), 0.0), 8.0)
+    for r in signals.ratings:
+        bid = r.get("book_id")
+        if str(bid).isdecimal() and float(r.get("rating") or 0) >= 3:
+            positive_ids[int(bid)] = max(positive_ids.get(int(bid), 0.0), float(r["rating"]) + 3.0)
+    for s in signals.shelves:
+        bid = s.get("book_id")
+        if str(bid).isdecimal():
+            weight = 3.0 if s.get("status") in {"read", "reading"} else 1.0
+            positive_ids[int(bid)] = max(positive_ids.get(int(bid), 0.0), weight)
+    if not positive_ids:
+        return {}
+    db_type, conn = get_conn()
+    try:
+        rows = repo.get_books_batch(conn, db_type, list(positive_ids.keys()))
+    finally:
+        conn.close()
+    lang_weights: dict[str, float] = {}
+    for row in rows:
+        bid = row.get("id")
+        code = normalize_language_code(row.get("language"))
+        if bid is not None and code:
+            w = positive_ids.get(int(bid), 1.0)
+            lang_weights[code] = lang_weights.get(code, 0.0) + w
+    total = sum(lang_weights.values())
+    return {code: w / total for code, w in lang_weights.items()} if total > 0 else {}
+
+
 def _rank_via_model(
     signals: Signals,
     user_id: Optional[str],
     limit: int,
 ) -> list[dict[str, Any]]:
-    response = ml_client.recommend_from_model(_payload_from_signals(signals, user_id, limit=max(limit, 48)))
+    hard_langs = normalize_language_list(signals.temporary_languages) or normalize_language_list(
+        signals.preferred_languages
+    )
+    fetch_limit = min(200, max(limit * 4, 100)) if hard_langs else max(limit, 48)
+    response = ml_client.recommend_from_model(
+        _payload_from_signals(signals, user_id, limit=fetch_limit)
+    )
     if not response:
         return []
     books = response.get("books") or []
     if not isinstance(books, list):
         return []
     namespace = str(response.get("id_namespace") or "book_id_csv")
-    return _hydrate_model_books(books, namespace)[:limit]
+    hydrated = _hydrate_model_books(books, namespace)
+    if hard_langs:
+        hard_set = set(hard_langs)
+        hydrated = [
+            book for book in hydrated if normalize_language_code(book.get("language")) in hard_set
+        ]
+    elif hydrated and not any("language" in item for item in books if isinstance(item, dict)):
+        # Legacy bundle without language metadata: apply soft boost at hydration time.
+        hist_dist = _history_language_distribution(signals)
+        if hist_dist:
+            for book in hydrated:
+                code = normalize_language_code(book.get("language"))
+                if code and code in hist_dist:
+                    book["score"] = float(book.get("score") or 0) + 0.20 * hist_dist[code]
+            hydrated.sort(key=lambda b: float(b.get("score") or 0), reverse=True)
+        elif signals.browser_languages:
+            browser_set = set(normalize_language_list(signals.browser_languages))
+            for book in hydrated:
+                if normalize_language_code(book.get("language")) in browser_set:
+                    book["score"] = float(book.get("score") or 0) + 0.10
+            hydrated.sort(key=lambda b: float(b.get("score") or 0), reverse=True)
+    return hydrated[:limit]
 
 
 def recommend(
@@ -219,6 +291,9 @@ def recommend(
     user_id: Optional[str] = None,
     answers: Optional[dict[str, Any]] = None,
     limit: int = 12,
+    *,
+    temporary_languages: Optional[list[str]] = None,
+    browser_languages: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
     if answers:
         signals = signals_from_answers(answers)
@@ -227,11 +302,26 @@ def recommend(
     else:
         signals = Signals()
 
+    if temporary_languages:
+        signals.temporary_languages = normalize_language_list(temporary_languages)
+    if browser_languages and not signals.browser_languages:
+        signals.browser_languages = normalize_language_list(browser_languages)
+
     return _rank_via_model(signals, user_id, limit)
 
 
-def build_sections(db: Session, user_id: Optional[str]) -> list[dict[str, Any]]:
+def build_sections(
+    db: Session,
+    user_id: Optional[str],
+    *,
+    temporary_languages: Optional[list[str]] = None,
+    browser_languages: Optional[list[str]] = None,
+) -> list[dict[str, Any]]:
     signals = collect_signals(db, user_id) if user_id else Signals()
+    if temporary_languages:
+        signals.temporary_languages = normalize_language_list(temporary_languages)
+    if browser_languages:
+        signals.browser_languages = normalize_language_list(browser_languages)
     has_taste = bool(
         signals.ratings or signals.genres or any(s.get("status") == "read" for s in signals.shelves)
     )

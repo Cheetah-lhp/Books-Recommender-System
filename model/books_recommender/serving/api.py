@@ -12,6 +12,7 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from books_recommender.data.languages import parse_accept_language
 from books_recommender.serving.runtime import DemoRecommender
 
 BookIds = Annotated[list[str], Field(max_length=1000)]
@@ -20,6 +21,7 @@ BookIds = Annotated[list[str], Field(max_length=1000)]
 class Preferences(BaseModel):
     genres: list[str] = Field(default_factory=list, max_length=50)
     favorite_books: BookIds = Field(default_factory=list)
+    languages: list[str] = Field(default_factory=list, max_length=20)
 
 
 class History(BaseModel):
@@ -45,6 +47,8 @@ class RecommendationRequest(BaseModel):
     ratings: list[Rating] = Field(default_factory=list, max_length=1000)
     feedback: Feedback = Field(default_factory=Feedback)
     candidates: BookIds = Field(default_factory=list)
+    temporary_languages: list[str] = Field(default_factory=list, max_length=20)
+    browser_languages: list[str] = Field(default_factory=list, max_length=20)
     limit: int = Field(default=50, ge=1, le=200)
     # Optional web_id -> book_id_csv map from the catalog API caller (avoids
     # synchronous callback into FastAPI while a worker is blocked on /recommend).
@@ -105,13 +109,23 @@ def create_app(
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "run_id": app.state.engine.manifest["run_id"]}
+        return {
+            "status": "ok",
+            "run_id": app.state.engine.manifest["run_id"],
+            "available_languages": getattr(app.state.engine, "available_languages", []),
+        }
 
     @app.post("/recommend")
-    def recommend(request: RecommendationRequest, authorization: str | None = Header(default=None)):
+    def recommend(
+        request: RecommendationRequest,
+        authorization: str | None = Header(default=None),
+        accept_language: str | None = Header(default=None),
+    ):
         if api_key and not secrets.compare_digest(authorization or "", f"Bearer {api_key}"):
             raise HTTPException(status_code=401, detail="Invalid model API key")
         payload = request.model_dump()
+        if not payload.get("browser_languages") and accept_language:
+            payload["browser_languages"] = parse_accept_language(accept_language)
         provided = {str(k): str(v) for k, v in (payload.pop("id_map", None) or {}).items() if v}
         ids = list(
             dict.fromkeys(
