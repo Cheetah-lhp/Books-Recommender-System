@@ -67,6 +67,10 @@ lượt full đã train vào Input rồi chọn **Save & Run All**. Notebook m�
 run `kaggle-full-20261204T002229Z` và 500 người dùng validation; có thể đổi
 `RESUME_RUN_ID` và `VALIDATION_USERS` trong cell tham số. Trước khi chạy trên
 Kaggle, nhánh `demo-ete` được notebook clone phải chứa các lệnh CLI tuning mới.
+Nếu artifacts chỉ nằm ở một version notebook cũ, mở đúng version đó trong
+Notebook Viewer, chọn **Output → New Dataset/Create Dataset**, đặt Dataset ở chế
+độ riêng tư rồi gắn Dataset vào Input của notebook tuning. Add Input trực tiếp
+từ notebook có thể chỉ lấy Output của version mới nhất.
 
 Notebook chạy lại `prepare` vì dữ liệu processed trong `/kaggle/temp` không được
 lưu qua phiên. Nó khôi phục model artifacts, lần lượt lưu ứng viên Popularity,
