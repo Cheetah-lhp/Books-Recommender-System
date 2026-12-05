@@ -189,6 +189,175 @@ def _seed_catalog_sqlite(db_path: Path) -> None:
             "hardcover",
             0,
         ),
+        # Multiple editions of the same work — must not flood "similar" also-bought.
+        (
+            10,
+            1010,
+            "To Kill a Mockingbird",
+            "Harper Lee",
+            "Classic novel",
+            "https://img/10.jpg",
+            "0061120081",
+            "9780061120084",
+            2006,
+            324,
+            "eng",
+            4.3,
+            90000,
+            "Harper",
+            '["fiction", "classic"]',
+            1,
+            21.99,
+            "paperback",
+            0,
+        ),
+        (
+            11,
+            1011,
+            "To Kill a Mockingbird",
+            "Harper Lee",
+            "Another edition",
+            "https://img/11.jpg",
+            "0446310786",
+            "9780446310789",
+            1988,
+            376,
+            "eng",
+            4.3,
+            80000,
+            "Grand Central",
+            '["fiction", "classic"]',
+            2,
+            13.99,
+            "paperback",
+            0,
+        ),
+        (
+            12,
+            1012,
+            "To Kill a Mocking Bird",
+            "Harper Lee",
+            "Spelling variant edition",
+            "https://img/12.jpg",
+            "0099419785",
+            "9780099419785",
+            2010,
+            309,
+            "eng",
+            4.3,
+            70000,
+            "Arrow",
+            '["fiction", "classic"]',
+            3,
+            25.99,
+            "paperback",
+            0,
+        ),
+        (
+            13,
+            1013,
+            "Go Set a Watchman",
+            "Harper Lee",
+            "Sequel / related novel",
+            "https://img/13.jpg",
+            "0062409859",
+            "9780062409850",
+            2015,
+            288,
+            "eng",
+            3.3,
+            50000,
+            "Harper",
+            '["fiction", "classic"]',
+            4,
+            18.99,
+            "hardcover",
+            0,
+        ),
+        (
+            14,
+            1014,
+            "1984",
+            "George Orwell",
+            "Dystopian classic",
+            "https://img/14.jpg",
+            "0451524934",
+            "9780451524935",
+            1950,
+            328,
+            "eng",
+            4.2,
+            60000,
+            "Signet",
+            '["fiction", "classic"]',
+            5,
+            9.99,
+            "paperback",
+            0,
+        ),
+        (
+            15,
+            1015,
+            "Matar a un ruiseñor",
+            "Harper Lee",
+            "Spanish translation of TKAM",
+            "https://img/15.jpg",
+            None,
+            None,
+            2015,
+            320,
+            "es",
+            4.3,
+            55000,
+            "Harper",
+            '["fiction", "classic"]',
+            6,
+            16.99,
+            "paperback",
+            0,
+        ),
+        (
+            16,
+            1016,
+            "Giết con chim nhại",
+            "Harper Lee",
+            "Vietnamese translation of TKAM",
+            "https://img/16.jpg",
+            None,
+            None,
+            2016,
+            330,
+            "vi",
+            4.3,
+            54000,
+            "Harper",
+            '["fiction", "classic"]',
+            7,
+            17.99,
+            "paperback",
+            0,
+        ),
+        (
+            17,
+            1017,
+            "Ne tirez pas sur l'oiseau moqueur",
+            "Harper Lee",
+            "French translation of TKAM",
+            "https://img/17.jpg",
+            None,
+            None,
+            2014,
+            340,
+            "fr",
+            4.3,
+            53000,
+            "Harper",
+            '["fiction", "classic"]',
+            8,
+            18.49,
+            "paperback",
+            0,
+        ),
     ]
     cur.executemany(
         """
@@ -211,6 +380,22 @@ def _seed_catalog_sqlite(db_path: Path) -> None:
             (1004, "classic"),
             (1005, "sci-fi"),
             (1006, "sci-fi"),
+            (1010, "fiction"),
+            (1010, "classic"),
+            (1011, "fiction"),
+            (1011, "classic"),
+            (1012, "fiction"),
+            (1012, "classic"),
+            (1013, "fiction"),
+            (1013, "classic"),
+            (1014, "fiction"),
+            (1014, "classic"),
+            (1015, "fiction"),
+            (1015, "classic"),
+            (1016, "fiction"),
+            (1016, "classic"),
+            (1017, "fiction"),
+            (1017, "classic"),
         ],
     )
     conn.commit()
@@ -245,6 +430,7 @@ def api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(books_router, "get_conn", _sqlite_get_conn)
     monkeypatch.setattr(users_router, "get_conn", _sqlite_get_conn)
     monkeypatch.setattr(amazon_svc, "get_conn", _sqlite_get_conn)
+    monkeypatch.setattr("app.services.book_service.get_conn", _sqlite_get_conn)
     monkeypatch.setattr(amazon_svc, "_ml_candidates", lambda *a, **kw: [])
 
     app.dependency_overrides[get_db] = _override_get_db
@@ -397,6 +583,60 @@ def test_amazon_recs_layers_and_filter_pills(api_env):
     # 404 on missing book
     r_missing = client.get("/api/books/999999/amazon-recs")
     assert r_missing.status_code == 404
+
+
+def _work_key(title: str) -> str:
+    """Test helper: alphanumeric-only casefold title (matches production work key)."""
+    return "".join(ch for ch in str(title).casefold() if ch.isalnum())
+
+
+def test_also_bought_similar_collapses_same_work_editions(api_env):
+    """Same-title editions must not fill the Similar carousel."""
+    client: TestClient = api_env["client"]
+
+    r = client.get("/api/books/10/amazon-recs?also_bought_filter=similar&limit=12")
+    assert r.status_code == 200
+    books = r.json()["customers_also_bought"]["books"]
+    assert books, "expected similar recommendations for book 10"
+
+    ids = [b["id"] for b in books]
+    assert 10 not in ids
+
+    from collections import Counter
+
+    work_keys = [_work_key(b["title"]) for b in books]
+    counts = Counter(work_keys)
+    seed_key = _work_key("To Kill a Mockingbird")
+    assert counts[seed_key] == 0, (
+        "seed work editions must be excluded from similar also-bought"
+    )
+    assert max(counts.values()) == 1, f"duplicate works in also-bought: {counts}"
+
+    # Distinct related titles should still surface (sequel / same-category).
+    titles = {b["title"] for b in books}
+    assert "Go Set a Watchman" in titles or "1984" in titles
+
+    # Similar carousel must not be dominated by the seed author (editions/translations).
+    seed_author = "Harper Lee"
+    same_author = sum(
+        1
+        for b in books
+        if seed_author.casefold() in str(b.get("author_name") or "").casefold()
+    )
+    assert same_author <= 1, f"too many seed-author rows in similar: {same_author}"
+    assert any(
+        seed_author.casefold() not in str(b.get("author_name") or "").casefold()
+        for b in books
+    ), "expected at least one different-author recommendation"
+
+    primary_authors = [
+        str(b.get("author_name") or "").split(",")[0].strip().casefold()
+        for b in books
+        if str(b.get("author_name") or "").strip()
+    ]
+    author_counts = Counter(primary_authors)
+    assert author_counts, "expected authors on similar recommendations"
+    assert max(author_counts.values()) == 1, f"author flood in similar: {author_counts}"
 
 
 def test_orders_crud_and_isolation(api_env):

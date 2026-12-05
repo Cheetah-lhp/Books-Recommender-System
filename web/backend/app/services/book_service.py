@@ -91,6 +91,19 @@ def extract_series_name(title: Optional[str]) -> Optional[str]:
     return series or None
 
 
+def normalize_work_title(title: Optional[str]) -> str:
+    """Collapse edition/spelling variants of the same work into one key.
+
+    Strips series parentheticals, other parentheticals, and non-alphanumeric
+    characters so \"To Kill a Mockingbird\" and \"To Kill a Mocking Bird\" match.
+    """
+    if not title:
+        return ""
+    s = _SERIES_RE.sub("", str(title))
+    s = re.sub(r"\([^)]*\)", " ", s)
+    return "".join(ch for ch in s.casefold() if ch.isalnum())
+
+
 def _normalize_formats(raw_formats: Any, base_price: float) -> list[dict[str, Any]]:
     if not isinstance(raw_formats, list) or not raw_formats:
         return build_fallback_formats(base_price)

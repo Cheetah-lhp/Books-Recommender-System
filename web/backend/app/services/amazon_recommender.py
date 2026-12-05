@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
@@ -20,6 +21,7 @@ from app.services.book_service import (
     format_book,
     get_book_by_id_cached,
     get_books_by_ids_cached,
+    normalize_work_title,
 )
 from app.services.swr import swr_or_compute
 import app.repositories.book_repo as repo
@@ -56,21 +58,98 @@ def _to_int(val: Any) -> Optional[int]:
         return None
 
 
+def _primary_author_key(author_name: Any) -> str:
+    return str(author_name or "").split(",")[0].strip().casefold()
+
+
+def _author_surnames(author_name: Any) -> set[str]:
+    """Last-token surnames across comma-separated author credits."""
+    surnames: set[str] = set()
+    for part in re.split(r"[,;/&]+", str(author_name or "")):
+        words = [
+            w
+            for w in re.findall(r"\w+", part.casefold(), flags=re.UNICODE)
+            if len(w) > 2
+        ]
+        if words:
+            surnames.add(words[-1])
+    return surnames
+
+
+def _collapse_same_work_books(
+    books: list[dict[str, Any]],
+    *,
+    exclude_work_keys: Optional[set[str]] = None,
+    limit: int,
+    seed_author: Optional[str] = None,
+    max_seed_author: Optional[int] = None,
+    max_per_author: Optional[int] = None,
+) -> list[dict[str, Any]]:
+    """Keep first book per normalized work title; drop seed-work editions.
+
+    ``max_seed_author`` caps rows sharing the seed book's primary author.
+    ``max_per_author`` caps every author surname group (Similar: avoid diary floods).
+    """
+    blocked = {k for k in (exclude_work_keys or set()) if k}
+    seen_works: set[str] = set(blocked)
+    seed_primary = _primary_author_key(seed_author) if seed_author else ""
+    seed_surnames = _author_surnames(seed_author) if seed_author else set()
+    seed_author_count = 0
+    seen_surnames: set[str] = set()
+    result: list[dict[str, Any]] = []
+    for book in books:
+        raw_title = str(book.get("title") or "")
+        key = normalize_work_title(raw_title)
+        if key:
+            if key in seen_works:
+                continue
+            # Omnibus / bundle titles that embed an excluded work ("A / B / C").
+            if (" / " in raw_title or " | " in raw_title) and any(
+                blocked_key and blocked_key in key for blocked_key in blocked
+            ):
+                continue
+            seen_works.add(key)
+        author_key = _primary_author_key(book.get("author_name"))
+        surnames = _author_surnames(book.get("author_name"))
+        if seed_primary and max_seed_author is not None:
+            same_seed = author_key == seed_primary or bool(surnames & seed_surnames)
+            if same_seed:
+                if seed_author_count >= max_seed_author:
+                    continue
+                seed_author_count += 1
+        if max_per_author is not None and surnames:
+            if surnames & seen_surnames:
+                continue
+            # One slot per surname group.
+            if max_per_author <= 1:
+                seen_surnames |= surnames
+        result.append(book)
+        if len(result) >= limit:
+            break
+    return result
+
+
 def _hydrate_ordered_ids(
     book_ids: list[int],
     exclude_ids: Optional[set[int]] = None,
+    exclude_work_keys: Optional[set[str]] = None,
     limit: int = 24,
+    seed_author: Optional[str] = None,
+    max_seed_author: Optional[int] = None,
+    max_per_author: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     """Fetch book rows for ordered numeric IDs, preserving order and formatting."""
     excluded = exclude_ids or set()
     ordered_unique: list[int] = []
     seen: set[int] = set()
+    # Over-fetch IDs so work-title collapse can still fill ``limit``.
+    fetch_cap = max(limit * 8, limit)
     for bid in book_ids:
         if bid is None or bid in excluded or bid in seen:
             continue
         seen.add(bid)
         ordered_unique.append(bid)
-        if len(ordered_unique) >= max(limit * 2, limit):
+        if len(ordered_unique) >= fetch_cap:
             break
 
     if not ordered_unique:
@@ -78,13 +157,15 @@ def _hydrate_ordered_ids(
 
     by_id = get_books_by_ids_cached(ordered_unique)
 
-    result: list[dict[str, Any]] = []
-    for bid in ordered_unique:
-        if bid in by_id:
-            result.append(by_id[bid])
-            if len(result) >= limit:
-                break
-    return result
+    ordered_books = [by_id[bid] for bid in ordered_unique if bid in by_id]
+    return _collapse_same_work_books(
+        ordered_books,
+        exclude_work_keys=exclude_work_keys,
+        limit=limit,
+        seed_author=seed_author,
+        max_seed_author=max_seed_author,
+        max_per_author=max_per_author,
+    )
 
 
 def _ml_candidates(
@@ -183,6 +264,7 @@ def _catalog_similar_ids(target: dict[str, Any], limit: int = 24) -> list[int]:
             preferred_tag_terms=[],
             normalized_tags=norm_tags,
             limit=max(1, min(limit, 100)),
+            target_title=str(target.get("title") or ""),
         )
         return [int(r["id"]) for r in rows if r.get("id") is not None]
     finally:
@@ -564,6 +646,12 @@ def get_customers_also_bought_or_read(
             "books": [],
         }
 
+    seed_work_key = normalize_work_title(target.get("title"))
+    exclude_works = {seed_work_key} if seed_work_key else set()
+    seed_author = str(target.get("author_name") or "").strip() or None
+    # Pull extra rows before work-collapse so the carousel still fills.
+    fetch_limit = min(100, max(safe_limit * 6, safe_limit + 5))
+
     books: list[dict[str, Any]] = []
     if is_cat_prefix:
         db_type, conn = get_conn()
@@ -571,18 +659,18 @@ def get_customers_also_bought_or_read(
             _, rows = repo.get_books_paginated(
                 conn,
                 db_type,
-                limit=min(100, safe_limit + 5),
+                limit=fetch_limit,
                 offset=0,
                 category=[cat_name],
                 sort="bestsellers",
             )
         finally:
             conn.close()
-        books = [
-            format_book(r)
-            for r in rows
-            if _to_int(r.get("id")) != book_id
-        ][:safe_limit]
+        books = _collapse_same_work_books(
+            [format_book(r) for r in rows if _to_int(r.get("id")) != book_id],
+            exclude_work_keys=exclude_works,
+            limit=safe_limit,
+        )
     elif norm_filter == "author":
         author_name = str(target.get("author_name") or "").strip()
         if author_name and author_name != "Unknown Author":
@@ -592,18 +680,18 @@ def get_customers_also_bought_or_read(
                 _, rows = repo.get_books_paginated(
                     conn,
                     db_type,
-                    limit=min(100, safe_limit + 5),
+                    limit=fetch_limit,
                     offset=0,
                     author=primary_author,
                     sort="bestsellers",
                 )
             finally:
                 conn.close()
-            books = [
-                format_book(r)
-                for r in rows
-                if _to_int(r.get("id")) != book_id
-            ][:safe_limit]
+            books = _collapse_same_work_books(
+                [format_book(r) for r in rows if _to_int(r.get("id")) != book_id],
+                exclude_work_keys=exclude_works,
+                limit=safe_limit,
+            )
     elif norm_filter == "series":
         series_name = target.get("series_name")
         if series_name:
@@ -612,7 +700,7 @@ def get_customers_also_bought_or_read(
                 _, rows = repo.get_books_paginated(
                     conn,
                     db_type,
-                    limit=min(100, safe_limit + 5),
+                    limit=fetch_limit,
                     offset=0,
                     q=str(series_name),
                     sort="published_year",
@@ -623,14 +711,22 @@ def get_customers_also_bought_or_read(
                 rows = []
             finally:
                 conn.close()
-            books = [
-                format_book(r)
-                for r in rows
-                if _to_int(r.get("id")) != book_id
-            ][:safe_limit]
+            books = _collapse_same_work_books(
+                [format_book(r) for r in rows if _to_int(r.get("id")) != book_id],
+                exclude_work_keys=exclude_works,
+                limit=safe_limit,
+            )
         if not books:
-            candidate_ids = _catalog_similar_ids(target, limit=safe_limit)
-            books = _hydrate_ordered_ids(candidate_ids, exclude_ids={book_id}, limit=safe_limit)
+            candidate_ids = _catalog_similar_ids(target, limit=fetch_limit)
+            books = _hydrate_ordered_ids(
+                candidate_ids,
+                exclude_ids={book_id},
+                exclude_work_keys=exclude_works,
+                limit=safe_limit,
+                seed_author=seed_author,
+                max_seed_author=1,
+                max_per_author=1,
+            )
     elif norm_filter == "categories":
         tags = [str(t) for t in (target.get("tags") or []) if str(t).strip()]
         if tags:
@@ -639,23 +735,27 @@ def get_customers_also_bought_or_read(
                 _, rows = repo.get_books_paginated(
                     conn,
                     db_type,
-                    limit=min(100, safe_limit + 5),
+                    limit=fetch_limit,
                     offset=0,
                     category=tags[:1],
                     sort="bestsellers",
                 )
             finally:
                 conn.close()
-            books = [
-                format_book(r)
-                for r in rows
-                if _to_int(r.get("id")) != book_id
-            ][:safe_limit]
+            books = _collapse_same_work_books(
+                [format_book(r) for r in rows if _to_int(r.get("id")) != book_id],
+                exclude_work_keys=exclude_works,
+                limit=safe_limit,
+            )
         if not books:
             books = _hydrate_ordered_ids(
-                _catalog_similar_ids(target, limit=safe_limit * 2),
+                _catalog_similar_ids(target, limit=fetch_limit),
                 exclude_ids={book_id},
+                exclude_work_keys=exclude_works,
                 limit=safe_limit,
+                seed_author=seed_author,
+                max_seed_author=1,
+                max_per_author=1,
             )
     else:
         # "similar": combine orders, user_books shelves, ML, catalog similar
@@ -675,7 +775,7 @@ def get_customers_also_bought_or_read(
                     .filter(OrderItem.order_id.in_(order_ids), OrderItem.book_id != book_id_str)
                     .group_by(OrderItem.book_id)
                     .order_by(desc("cnt"))
-                    .limit(safe_limit)
+                    .limit(fetch_limit)
                     .all()
                 )
                 for bid_raw, _ in co_orders:
@@ -699,7 +799,7 @@ def get_customers_also_bought_or_read(
                     .filter(UserBook.user_id.in_(shelf_users), UserBook.book_id != book_id_str)
                     .group_by(UserBook.book_id)
                     .order_by(desc("cnt"))
-                    .limit(safe_limit)
+                    .limit(fetch_limit)
                     .all()
                 )
                 for bid_raw, _ in co_shelved:
@@ -709,13 +809,22 @@ def get_customers_also_bought_or_read(
         except Exception:
             pass
 
+        ml_limit = min(48, fetch_limit)
         candidate_ids.extend(
-            _ml_ids[:safe_limit] if _ml_ids is not None else _ml_candidates([book_id], limit=safe_limit)
+            _ml_ids[:ml_limit] if _ml_ids is not None else _ml_candidates([book_id], limit=ml_limit)
         )
-        if len(candidate_ids) < safe_limit:
-            candidate_ids.extend(_catalog_similar_ids(target, limit=safe_limit * 2))
+        # Always blend catalog similar so same-author editions cannot monopolize.
+        candidate_ids.extend(_catalog_similar_ids(target, limit=fetch_limit))
 
-        books = _hydrate_ordered_ids(candidate_ids, exclude_ids={book_id}, limit=safe_limit)
+        books = _hydrate_ordered_ids(
+            candidate_ids,
+            exclude_ids={book_id},
+            exclude_work_keys=exclude_works,
+            limit=safe_limit,
+            seed_author=seed_author,
+            max_seed_author=1,
+            max_per_author=1,
+        )
 
     payload = {
         "filter": norm_filter,

@@ -244,6 +244,7 @@ def _compute_similar_payload(
             preferred_tag_terms=preferred_tag_terms,
             normalized_tags=normalized_tags,
             limit=limit,
+            target_title=str(target.get("title") or ""),
         )
     finally:
         conn.close()

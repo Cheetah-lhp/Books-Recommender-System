@@ -1110,6 +1110,59 @@ def get_target_book_categories(conn, db_type: str, goodreads_id: int) -> List[st
         return [str(_row_val(r, "category", 0)) for r in cur.fetchall() if _row_val(r, "category", 0)]
 
 
+def _collapse_similar_by_work(
+    rows: List[Dict[str, Any]],
+    *,
+    target_title: str,
+    limit: int,
+    max_per_author: int = 1,
+) -> List[Dict[str, Any]]:
+    """Drop seed-work editions and keep one row per work title / author surname."""
+    import re
+
+    from app.services.book_service import normalize_work_title
+
+    def _surnames(author_name: Any) -> set[str]:
+        out: set[str] = set()
+        for part in re.split(r"[,;/&]+", str(author_name or "")):
+            words = [
+                w
+                for w in re.findall(r"\w+", part.casefold(), flags=re.UNICODE)
+                if len(w) > 2
+            ]
+            if words:
+                out.add(words[-1])
+        return out
+
+    seed_key = normalize_work_title(target_title)
+    seen: set[str] = {seed_key} if seed_key else set()
+    seen_surnames: set[str] = set()
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        raw_title = str(row.get("title") or "")
+        key = normalize_work_title(raw_title)
+        if key:
+            if key in seen:
+                continue
+            if (
+                seed_key
+                and (" / " in raw_title or " | " in raw_title)
+                and seed_key in key
+            ):
+                continue
+            seen.add(key)
+        surnames = _surnames(row.get("author_name"))
+        if max_per_author > 0 and surnames:
+            if surnames & seen_surnames:
+                continue
+            if max_per_author <= 1:
+                seen_surnames |= surnames
+        out.append(row)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def get_similar_books(
     conn,
     db_type: str,
@@ -1120,14 +1173,17 @@ def get_similar_books(
     preferred_tag_terms: List[str],
     normalized_tags: List[str],
     limit: int,
+    target_title: str = "",
 ) -> List[Dict[str, Any]]:
     if _is_full_schema(conn, db_type):
         return _get_similar_books_full(
             conn, db_type, target_id, author_name, language,
             book_tag_terms, preferred_tag_terms, normalized_tags, limit,
+            target_title=target_title,
         )
 
     # Tim cac cuon sach tuong dong theo the loai hoac tac gia (legacy)
+    fetch_cap = max(limit * 6, limit)
     with _cursor(conn) as cur:
         if normalized_tags:
             placeholders = ", ".join(["%s"] * len(normalized_tags))
@@ -1166,7 +1222,7 @@ def get_similar_books(
                 ORDER BY matched_tag_score DESC, b.rating DESC, b.ratings_count DESC
                 LIMIT %s
             """
-            cur.execute(_prepare_sql(sql, db_type), [*score_params, target_id, *normalized_tags, limit])
+            cur.execute(_prepare_sql(sql, db_type), [*score_params, target_id, *normalized_tags, fetch_cap])
         else:
             sql = f"""
                 SELECT {_LEGACY_BOOK_COLUMNS}
@@ -1176,8 +1232,9 @@ def get_similar_books(
                          rating DESC, ratings_count DESC
                 LIMIT %s
             """
-            cur.execute(_prepare_sql(sql, db_type), [target_id, author_name, language, author_name, limit])
-        return [_normalize_row(r) for r in cur.fetchall()]
+            cur.execute(_prepare_sql(sql, db_type), [target_id, author_name, language, author_name, fetch_cap])
+        rows = [_normalize_row(r) for r in cur.fetchall()]
+        return _collapse_similar_by_work(rows, target_title=target_title, limit=limit)
 
 
 def _get_similar_books_full(
@@ -1190,6 +1247,7 @@ def _get_similar_books_full(
     preferred_tag_terms: List[str],
     normalized_tags: List[str],
     limit: int,
+    target_title: str = "",
 ) -> List[Dict[str, Any]]:
     available_genres = _get_distinct_genres(conn, db_type)
     exact_book_genres = set(_match_genre_labels(book_tag_terms, available_genres))
@@ -1198,6 +1256,7 @@ def _get_similar_books_full(
 
     candidate_ids: List[int] = []
     seen_ids = {int(target_id)}
+    same_author_ids: set = set()
 
     def _add_candidate(bid: Any) -> None:
         if bid is None:
@@ -1208,13 +1267,14 @@ def _get_similar_books_full(
             candidate_ids.append(bid_int)
 
     with _cursor(conn) as cur:
-        # 1. Sach cung tac gia
+        # 1. Track same-author IDs for scoring, but only keep a small slice in the
+        # candidate pool so edition/translation floods do not crowd out genre neighbors.
         cur.execute(
             _prepare_sql("SELECT author_id FROM book_authors_map WHERE book_id = %s", db_type),
             [target_id],
         )
         target_aids = [str(_row_val(r, "author_id", 0)) for r in cur.fetchall() if _row_val(r, "author_id", 0)]
-        same_author_ids = set()
+        same_author_cap = max(limit, 8)
         if target_aids:
             a_ph = ", ".join(["%s"] * len(target_aids))
             cur.execute(
@@ -1224,15 +1284,20 @@ def _get_similar_books_full(
                 ),
                 [*target_aids, max(limit * 4, 40)],
             )
+            same_author_added = 0
             for r in cur.fetchall():
                 bid = _row_val(r, "book_id", 0)
                 if bid is not None and int(bid) != int(target_id):
                     same_author_ids.add(int(bid))
-                    _add_candidate(bid)
+                    if same_author_added < same_author_cap:
+                        _add_candidate(bid)
+                        same_author_added += 1
 
-        # 2. Ung vien theo tung genre su dung idx_genres_genre_votes (genres, votes)
-        per_genre_cap = max(limit * 3, 40)
-        for gname in all_target_genres[:4]:
+        # 2. Ung vien theo tung genre su dung idx_genres_genre_votes (genres, votes).
+        # Over-fetch heavily: many top-voted rows are editions/translations of the
+        # same few works and get collapsed later.
+        per_genre_cap = max(limit * 12, 120)
+        for gname in all_target_genres[:6]:
             cur.execute(
                 _prepare_sql(
                     "SELECT book_id FROM genres WHERE genres = %s AND votes > 0 ORDER BY votes DESC LIMIT %s",
@@ -1244,14 +1309,14 @@ def _get_similar_books_full(
                 _add_candidate(_row_val(r, "book_id", 0))
 
         # 3. Fallback theo language neu it ung vien
-        if len(candidate_ids) < limit and language:
+        if len(candidate_ids) < max(limit * 4, 40) and language:
             cur.execute(
                 _prepare_sql(
                     "SELECT book_id FROM books WHERE book_id <> %s AND language_code = %s "
                     "ORDER BY ratings_count DESC LIMIT %s",
                     db_type,
                 ),
-                [target_id, language, limit * 4],
+                [target_id, language, max(limit * 12, 120)],
             )
             for r in cur.fetchall():
                 _add_candidate(_row_val(r, "book_id", 0))
@@ -1259,7 +1324,7 @@ def _get_similar_books_full(
         if not candidate_ids:
             return []
 
-        capped_ids = candidate_ids[: max(limit * 3, 60)]
+        capped_ids = candidate_ids[: max(limit * 20, 240)]
         ph = ", ".join(["%s"] * len(capped_ids))
         cur.execute(
             _prepare_sql(f"{_FULL_BOOK_SELECT} WHERE b.book_id IN ({ph})", db_type),
@@ -1270,13 +1335,14 @@ def _get_similar_books_full(
     def _score(book: Dict[str, Any]) -> Tuple[int, int, float, int]:
         b_genres = set(book.get("tags") or [])
         tag_score = 2 * len(b_genres & exact_book_genres) + len(b_genres & exact_pref_genres)
-        is_same_author = 1 if int(book["id"]) in same_author_ids else 0
+        # Prefer different authors so Similar is not all editions/translations.
+        other_author = 0 if int(book["id"]) in same_author_ids else 1
         rating = float(book.get("rating") or 0)
         rc = int(book.get("ratings_count") or 0)
-        return (tag_score, is_same_author, rating, rc)
+        return (tag_score, other_author, rating, rc)
 
     hydrated.sort(key=_score, reverse=True)
-    return hydrated[:limit]
+    return _collapse_similar_by_work(hydrated, target_title=target_title, limit=limit)
 
 
 def get_sample_reviews(conn, db_type: str, goodreads_id: int, limit: int) -> List[Dict[str, Any]]:
