@@ -108,11 +108,11 @@ def test_recommender_adapter_hard_filter_and_temp_override(monkeypatch):
         captured_payloads.append(payload)
         return {
             "id_namespace": "book_id_csv",
-            "books": [
-                {"id": "201", "score": 0.99, "reason": "Popular"},
-                {"id": "102", "score": 0.80, "reason": "Match"},
-                {"id": "101", "score": 0.70, "reason": "Match"},
-            ],
+                "books": [
+                    {"id": "201", "score": 0.85, "reason": "Popular"},
+                    {"id": "102", "score": 0.80, "reason": "Match"},
+                    {"id": "101", "score": 0.70, "reason": "Match"},
+                ],
         }
 
     monkeypatch.setattr(ml_client, "recommend_from_model", fake_model)

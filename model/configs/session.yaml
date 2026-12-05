@@ -1,0 +1,67 @@
+# Session hybrid (Co-visitation + SASRec, fused by RRF).
+# Values marked "audit" were chosen from model/books_recommender/session/audit.py output
+# (see data/processed/session/audit.json); re-run the audit before changing them.
+seed: 42
+
+paths:
+  reviews: data/full_data/reviews
+  interactions: data/full_data/interactions
+  books: data/full_data/books
+  works: data/full_data/works
+  output: data/processed/session
+  artifacts: artifacts/session
+
+session:
+  # audit (5% user sample, 446k rows): median inter-event gap 112h; share of test targets that
+  # have an in-session context is 9.8% @24h, 14.9% @72h, 23.0% @168h, 45.8% @720h.
+  # 168h (7 days, "book" session) is the default; 24/72/168/720 are ablated in offline eval.
+  gap_hours: 168
+  max_len: 30
+  min_events: 5
+  min_item_support: 5
+  max_items: 100000
+  n_buckets: 64
+  # audit: threshold 20 drops 1.3% of events (bulk imports); 50 drops 0.7%.
+  # audit: 95% of events are "strong" under read_at_or_rating4 (read_at present for 82% of rows),
+  # so weak signal is scarce -> weak/strong rules are ablated, see DATA NOTES in kaggle/README.md.
+  bulk_threshold: 20
+  strong_rule: read_at_or_rating4
+  strong_rating_min: 4
+  drop_ratings: [1, 2]
+  max_users: null
+
+covis:
+  window: 30
+  inference_last_n: 15
+  tau: 5.0
+  weak_strong_weight: 6.0
+  weak_strong_far_weight: 3.0
+  weak_strong_near_positions: 1
+  strong_strong_weight: 3.0
+  pair_window_days: 14
+  shards: 8
+  prune_per_item: 100
+  top_neighbours: 20
+
+sasrec:
+  d_model: 128
+  n_heads: 4
+  n_layers: 2
+  dropout: 0.2
+  use_type_embedding: true
+  negatives: 256
+  batch_size: 512
+  lr: 0.001
+  epochs: 30
+  patience: 4
+  fp16: true
+  eval_max_samples: 50000
+  time_budget_minutes: null
+
+hybrid:
+  k: 10
+  w_sas: 0.6
+  candidates: 50
+  limit: 20
+  tune_k: [10, 30, 60]
+  tune_w: [0.3, 0.5, 0.6, 0.8, 1.0]

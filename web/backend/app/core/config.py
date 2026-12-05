@@ -34,6 +34,15 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://redis:6379/0"
     REDIS_ENABLED: bool = True
     RECOMMENDATION_CACHE_TTL_SECONDS: int = 600
+    # Stale-while-revalidate: serve entries older than the soft window
+    # immediately and refresh them in the background (hard cap = TTL above).
+    RECOMMENDATION_SWR_SOFT_SECONDS: int = 120
+    SESSION_SWR_SOFT_SECONDS: int = 60
+    BOOK_DETAIL_CACHE_TTL_SECONDS: int = 86400
+    BOOK_SIMILAR_CACHE_TTL_SECONDS: int = 86400
+    BOOK_SIMILAR_SWR_SOFT_SECONDS: int = 3600
+    AMAZON_CACHE_TTL_SECONDS: int = 86400
+    AMAZON_SWR_SOFT_SECONDS: int = 3600
     CATEGORIES_CACHE_TTL_SECONDS: int = 300
     STATS_CACHE_TTL_SECONDS: int = 120
 
@@ -44,6 +53,23 @@ class Settings(BaseSettings):
     ML_RECOMMENDER_URL: str = "http://recommender:8001"
     ML_API_KEY: str = ""
     ML_RECOMMEND_TIMEOUT_SECONDS: float = 3.0
+
+    # Session recommender (Co-visitation + SASRec, RRF). SESSION_GAP_HOURS must equal the
+    # model bundle's `session_gap_hours` (the model /health exposes it; mismatch is logged).
+    SESSION_GAP_HOURS: float = 168.0
+    SESSION_MAX_EVENTS: int = 30
+    SESSION_EVENT_RETENTION_DAYS: int = 30
+    SESSION_RECOMMENDATION_CACHE_TTL_SECONDS: int = 300
+    ML_SESSION_TIMEOUT_SECONDS: float = 2.5
+
+    # Book cover fallback (Open Library -> Goodreads -> Google Books). Hot-links CDN,
+    # never downloads images; graceful degrade to DB cover_url / placeholder.
+    COVER_FALLBACK_ENABLED: bool = True
+    COVER_FETCH_TIMEOUT_SECONDS: float = 5.0
+    COVER_CHECK_TIMEOUT_SECONDS: float = 5.0
+    COVER_POSITIVE_TTL_SECONDS: int = 604800  # 7 days
+    COVER_NEGATIVE_TTL_SECONDS: int = 86400  # 24h
+    GOOGLE_BOOKS_API_KEY: str = ""
 
     model_config = SettingsConfigDict(
         env_file=str(PROJECT_DIR / ".env"),

@@ -35,7 +35,9 @@ _TOTAL_COUNT_CACHE: Dict[Tuple[str, str, str], Tuple[float, int]] = {}
 _STATS_CACHE: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
 _POPULAR_AUTHORS_CACHE: Dict[Tuple[str, str, str], Tuple[float, List[Dict[str, Any]]]] = {}
 _LANGUAGES_SUMMARY_CACHE: Dict[Tuple[str, str, str, int], Tuple[float, List[Dict[str, Any]]]] = {}
+_BOOK_ROW_CACHE: Dict[Tuple[str, str, str, int], Tuple[float, Dict[str, Any]]] = {}
 _MYSQL_CATALOG_CACHE_TTL = 600.0
+_BOOK_ROW_CACHE_MAX = 4000
 
 _EN_STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from",
@@ -66,11 +68,45 @@ _FULL_BOOK_SELECT = """
     FROM books b
 """
 
+# List queries don't need description (LONGTEXT) for cards: smaller payload per row.
+_LIGHT_BOOK_SELECT = _FULL_BOOK_SELECT.replace("b.description AS description,", "'' AS description,")
+
+
 _LEGACY_BOOK_COLUMNS = """
     id, goodreads_id, title, author_name, description, cover_url,
     isbn, isbn13, published_year, pages, language, rating,
     ratings_count, publisher, tags, trending_rank, price
 """
+
+
+_FULLTEXT_CACHE: Dict[Tuple[str, str, str, str, str], bool] = {}
+
+
+def _has_fulltext(conn, db_type: str, table: str, column: str) -> bool:
+    """True when `table.column` has a FULLTEXT index (cached; MATCH() errors without one)."""
+    key = _conn_cache_key(conn, db_type)
+    if key is None:
+        return False
+    ck = (*key, table, column)
+    with _SCHEMA_CACHE_LOCK:
+        hit = _FULLTEXT_CACHE.get(ck)
+    if hit is not None:
+        return hit
+    found = False
+    try:
+        with _cursor(conn) as cur:
+            cur.execute(
+                "SELECT 1 FROM information_schema.statistics "
+                "WHERE table_schema = DATABASE() AND table_name = %s AND column_name = %s "
+                "AND index_type = 'FULLTEXT' LIMIT 1",
+                [table, column],
+            )
+            found = cur.fetchone() is not None
+    except Exception:
+        found = False
+    with _SCHEMA_CACHE_LOCK:
+        _FULLTEXT_CACHE[ck] = found
+    return found
 
 
 def _prepare_sql(sql: str, db_type: str) -> str:
@@ -160,149 +196,9 @@ def _build_format_where(
     norm = (fmt or "all").strip().lower()
     if norm in ("", "all"):
         return None, []
-
-
-def _build_language_where(
-    languages: Optional[List[str]], col_expr: str
-) -> Tuple[Optional[str], List[Any]]:
-    norm_langs = normalize_language_list(languages)
-    if not norm_langs:
-        return None, []
-    exact_values: List[str] = []
-    like_clauses: List[str] = []
-    params: List[Any] = []
-    expr = f"LOWER(TRIM(COALESCE({col_expr}, '')))"
-    for code in norm_langs:
-        for variant in language_variants(code):
-            if variant not in exact_values:
-                exact_values.append(variant)
-        like_clauses.append(f"{expr} LIKE %s")
-        params.append(f"{code}-%")
-    parts: List[str] = []
-    all_params: List[Any] = []
-    if exact_values:
-        ph = ", ".join(["%s"] * len(exact_values))
-        parts.append(f"{expr} IN ({ph})")
-        all_params.extend(exact_values)
-    parts.extend(like_clauses)
-    all_params.extend(params)
-    return "(" + " OR ".join(parts) + ")", all_params
-
-
-def get_available_languages(
-    conn, db_type: str, min_books: int = 20
-) -> List[Dict[str, Any]]:
-    """Return languages with enough books in the catalog, sorted by book count descending."""
-    threshold = max(1, int(min_books))
-    key = _conn_cache_key(conn, db_type)
-    cache_key = (*key, threshold) if key is not None else None
-    if cache_key is not None:
-        with _TTL_CACHE_LOCK:
-            hit = _LANGUAGES_SUMMARY_CACHE.get(cache_key)
-        if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
-            return hit[1]
-
-    is_full = _is_full_schema(conn, db_type)
-    col = "language_code" if is_full else "language"
-    counts: Dict[str, int] = {}
-    with _cursor(conn) as cur:
-        cur.execute(f"SELECT {col} AS lang, COUNT(*) AS cnt FROM books GROUP BY {col}")
-        for r in cur.fetchall():
-            code = normalize_language_code(_row_val(r, "lang", 0))
-            cnt = int(_row_val(r, "cnt", 1) or 0)
-            if code and cnt > 0:
-                counts[code] = counts.get(code, 0) + cnt
-
-    sorted_langs = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
-    filtered = [
-        {"code": code, "label": language_label(code), "count": cnt}
-        for code, cnt in sorted_langs
-        if cnt >= threshold
-    ]
-    if not filtered and sorted_langs:
-        if "en" in counts:
-            filtered = [{"code": "en", "label": language_label("en"), "count": counts["en"]}]
-        else:
-            top_code, top_cnt = sorted_langs[0]
-            filtered = [{"code": top_code, "label": language_label(top_code), "count": top_cnt}]
-
-    if cache_key is not None and filtered:
-        with _TTL_CACHE_LOCK:
-            _LANGUAGES_SUMMARY_CACHE[cache_key] = (time.monotonic(), filtered)
-    return filtered
     has_format, has_is_ebook = _get_books_format_columns(conn, db_type)
     if not has_format and not has_is_ebook:
         return None, []
-
-
-def _build_language_where(
-    languages: Optional[List[str]], col_expr: str
-) -> Tuple[Optional[str], List[Any]]:
-    norm_langs = normalize_language_list(languages)
-    if not norm_langs:
-        return None, []
-    exact_values: List[str] = []
-    like_clauses: List[str] = []
-    params: List[Any] = []
-    expr = f"LOWER(TRIM(COALESCE({col_expr}, '')))"
-    for code in norm_langs:
-        for variant in language_variants(code):
-            if variant not in exact_values:
-                exact_values.append(variant)
-        like_clauses.append(f"{expr} LIKE %s")
-        params.append(f"{code}-%")
-    parts: List[str] = []
-    all_params: List[Any] = []
-    if exact_values:
-        ph = ", ".join(["%s"] * len(exact_values))
-        parts.append(f"{expr} IN ({ph})")
-        all_params.extend(exact_values)
-    parts.extend(like_clauses)
-    all_params.extend(params)
-    return "(" + " OR ".join(parts) + ")", all_params
-
-
-def get_available_languages(
-    conn, db_type: str, min_books: int = 20
-) -> List[Dict[str, Any]]:
-    """Return languages with enough books in the catalog, sorted by book count descending."""
-    threshold = max(1, int(min_books))
-    key = _conn_cache_key(conn, db_type)
-    cache_key = (*key, threshold) if key is not None else None
-    if cache_key is not None:
-        with _TTL_CACHE_LOCK:
-            hit = _LANGUAGES_SUMMARY_CACHE.get(cache_key)
-        if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
-            return hit[1]
-
-    is_full = _is_full_schema(conn, db_type)
-    col = "language_code" if is_full else "language"
-    counts: Dict[str, int] = {}
-    with _cursor(conn) as cur:
-        cur.execute(f"SELECT {col} AS lang, COUNT(*) AS cnt FROM books GROUP BY {col}")
-        for r in cur.fetchall():
-            code = normalize_language_code(_row_val(r, "lang", 0))
-            cnt = int(_row_val(r, "cnt", 1) or 0)
-            if code and cnt > 0:
-                counts[code] = counts.get(code, 0) + cnt
-
-    sorted_langs = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
-    filtered = [
-        {"code": code, "label": language_label(code), "count": cnt}
-        for code, cnt in sorted_langs
-        if cnt >= threshold
-    ]
-    if not filtered and sorted_langs:
-        if "en" in counts:
-            filtered = [{"code": "en", "label": language_label("en"), "count": counts["en"]}]
-        else:
-            top_code, top_cnt = sorted_langs[0]
-            filtered = [{"code": top_code, "label": language_label(top_code), "count": top_cnt}]
-
-    if cache_key is not None and filtered:
-        with _TTL_CACHE_LOCK:
-            _LANGUAGES_SUMMARY_CACHE[cache_key] = (time.monotonic(), filtered)
-    return filtered
 
     col_fmt = f"{alias}format" if alias else "format"
     col_ebook = f"{alias}is_ebook" if alias else "is_ebook"
@@ -323,76 +219,6 @@ def get_available_languages(
         if has_format:
             return f"LOWER(COALESCE({col_fmt}, '')) LIKE %s", ["%audio%"]
         return None, []
-
-
-def _build_language_where(
-    languages: Optional[List[str]], col_expr: str
-) -> Tuple[Optional[str], List[Any]]:
-    norm_langs = normalize_language_list(languages)
-    if not norm_langs:
-        return None, []
-    exact_values: List[str] = []
-    like_clauses: List[str] = []
-    params: List[Any] = []
-    expr = f"LOWER(TRIM(COALESCE({col_expr}, '')))"
-    for code in norm_langs:
-        for variant in language_variants(code):
-            if variant not in exact_values:
-                exact_values.append(variant)
-        like_clauses.append(f"{expr} LIKE %s")
-        params.append(f"{code}-%")
-    parts: List[str] = []
-    all_params: List[Any] = []
-    if exact_values:
-        ph = ", ".join(["%s"] * len(exact_values))
-        parts.append(f"{expr} IN ({ph})")
-        all_params.extend(exact_values)
-    parts.extend(like_clauses)
-    all_params.extend(params)
-    return "(" + " OR ".join(parts) + ")", all_params
-
-
-def get_available_languages(
-    conn, db_type: str, min_books: int = 20
-) -> List[Dict[str, Any]]:
-    """Return languages with enough books in the catalog, sorted by book count descending."""
-    threshold = max(1, int(min_books))
-    key = _conn_cache_key(conn, db_type)
-    cache_key = (*key, threshold) if key is not None else None
-    if cache_key is not None:
-        with _TTL_CACHE_LOCK:
-            hit = _LANGUAGES_SUMMARY_CACHE.get(cache_key)
-        if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
-            return hit[1]
-
-    is_full = _is_full_schema(conn, db_type)
-    col = "language_code" if is_full else "language"
-    counts: Dict[str, int] = {}
-    with _cursor(conn) as cur:
-        cur.execute(f"SELECT {col} AS lang, COUNT(*) AS cnt FROM books GROUP BY {col}")
-        for r in cur.fetchall():
-            code = normalize_language_code(_row_val(r, "lang", 0))
-            cnt = int(_row_val(r, "cnt", 1) or 0)
-            if code and cnt > 0:
-                counts[code] = counts.get(code, 0) + cnt
-
-    sorted_langs = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
-    filtered = [
-        {"code": code, "label": language_label(code), "count": cnt}
-        for code, cnt in sorted_langs
-        if cnt >= threshold
-    ]
-    if not filtered and sorted_langs:
-        if "en" in counts:
-            filtered = [{"code": "en", "label": language_label("en"), "count": counts["en"]}]
-        else:
-            top_code, top_cnt = sorted_langs[0]
-            filtered = [{"code": top_code, "label": language_label(top_code), "count": top_cnt}]
-
-    if cache_key is not None and filtered:
-        with _TTL_CACHE_LOCK:
-            _LANGUAGES_SUMMARY_CACHE[cache_key] = (time.monotonic(), filtered)
-    return filtered
     if norm == "print":
         parts = []
         params = []
@@ -448,12 +274,38 @@ def get_available_languages(
             hit = _LANGUAGES_SUMMARY_CACHE.get(cache_key)
         if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
             return hit[1]
+        try:
+            from app.core.redis_client import cache_get_json
+            rcached = cache_get_json(f"catalog:languages:{key}:{threshold}")
+            if isinstance(rcached, list) and rcached:
+                with _TTL_CACHE_LOCK:
+                    _LANGUAGES_SUMMARY_CACHE[cache_key] = (time.monotonic(), rcached)
+                return rcached
+        except Exception:
+            pass
 
     is_full = _is_full_schema(conn, db_type)
     col = "language_code" if is_full else "language"
     counts: Dict[str, int] = {}
     with _cursor(conn) as cur:
-        cur.execute(f"SELECT {col} AS lang, COUNT(*) AS cnt FROM books GROUP BY {col}")
+        if is_full and db_type == "mysql":
+            # Full-table GROUP BY over 1.3M rows exceeds the 5s cloud read_timeout.
+            # Sampling the top 30k most-rated books via idx_books_ratings_avg runs
+            # in <400ms and covers every language that has meaningful catalog depth.
+            cur.execute(
+                """
+                SELECT language_code AS lang, COUNT(*) AS cnt
+                FROM (
+                    SELECT language_code
+                    FROM books FORCE INDEX (idx_books_ratings_avg)
+                    ORDER BY ratings_count DESC
+                    LIMIT 30000
+                ) t
+                GROUP BY language_code
+                """
+            )
+        else:
+            cur.execute(f"SELECT {col} AS lang, COUNT(*) AS cnt FROM books GROUP BY {col}")
         for r in cur.fetchall():
             code = normalize_language_code(_row_val(r, "lang", 0))
             cnt = int(_row_val(r, "cnt", 1) or 0)
@@ -476,6 +328,11 @@ def get_available_languages(
     if cache_key is not None and filtered:
         with _TTL_CACHE_LOCK:
             _LANGUAGES_SUMMARY_CACHE[cache_key] = (time.monotonic(), filtered)
+        try:
+            from app.core.redis_client import cache_set_json
+            cache_set_json(f"catalog:languages:{key}:{threshold}", filtered, 86400)
+        except Exception:
+            pass
     return filtered
 
 
@@ -486,18 +343,36 @@ def _get_distinct_genres(conn, db_type: str) -> List[str]:
             cached = _DISTINCT_GENRES_CACHE.get(key)
         if cached is not None:
             return cached
+        try:
+            from app.core.redis_client import cache_get_json
+            rcached = cache_get_json(f"catalog:distinct_genres:{key}")
+            if isinstance(rcached, list) and rcached:
+                with _SCHEMA_CACHE_LOCK:
+                    _DISTINCT_GENRES_CACHE[key] = rcached
+                return rcached
+        except Exception:
+            pass
 
-    with _cursor(conn) as cur:
-        cur.execute("SELECT DISTINCT genres FROM genres")
-        genres = [
-            str(_row_val(r, "genres", 0))
-            for r in cur.fetchall()
-            if _row_val(r, "genres", 0)
-        ]
+    if db_type == "mysql" and _is_full_schema(conn, db_type):
+        summary = get_categories_summary(conn, db_type, limit=50)
+        genres = [str(r["category"]) for r in summary if r.get("category")]
+    else:
+        with _cursor(conn) as cur:
+            cur.execute("SELECT DISTINCT genres FROM genres")
+            genres = [
+                str(_row_val(r, "genres", 0))
+                for r in cur.fetchall()
+                if _row_val(r, "genres", 0)
+            ]
 
     if key is not None and genres:
         with _SCHEMA_CACHE_LOCK:
             _DISTINCT_GENRES_CACHE[key] = genres
+        try:
+            from app.core.redis_client import cache_set_json
+            cache_set_json(f"catalog:distinct_genres:{key}", genres, 86400)
+        except Exception:
+            pass
     return genres
 
 
@@ -544,14 +419,16 @@ def _find_book_ids_by_author_query(cur, db_type: str, q: str, limit_authors: int
         return []
     author_ids: List[str] = []
     if db_type == "mysql":
-        ft_q = _ft_boolean_query(q)
+        ft_q = _ft_boolean_query(q) if _has_fulltext(cur.connection, db_type, "authors", "name") else ""
         if ft_q:
             cur.execute(
                 "SELECT author_id FROM authors WHERE MATCH(name) AGAINST(%s IN BOOLEAN MODE) LIMIT %s",
                 [ft_q, limit_authors],
             )
             author_ids = [str(_row_val(r, "author_id", 0)) for r in cur.fetchall() if _row_val(r, "author_id", 0)]
-        if not author_ids:
+        if not author_ids and _has_fulltext(cur.connection, db_type, "authors", "name"):
+            # Prefix LIKE on `authors.name` has no index and scans the whole table (~4s);
+            # only run it when the FULLTEXT path is available as a cheap complement.
             cur.execute(
                 "SELECT author_id FROM authors WHERE name LIKE %s LIMIT %s",
                 [f"{q.strip()}%", limit_authors],
@@ -609,65 +486,41 @@ def _hydrate_full_books(cur, db_type: str, rows: List[Any]) -> List[Dict[str, An
         return normalized
 
     ph = ", ".join(["%s"] * len(book_ids))
-    bam_sql = _prepare_sql(
-        f"SELECT book_id, author_id, role FROM book_authors_map WHERE book_id IN ({ph})",
+    # Single JOIN query instead of separate book_authors_map + authors round-trips.
+    author_sql = _prepare_sql(
+        f"""
+        SELECT bam.book_id, bam.role, a.name
+        FROM book_authors_map bam
+        JOIN authors a ON a.author_id = bam.author_id
+        WHERE bam.book_id IN ({ph})
+        """,
         db_type,
     )
-    cur.execute(bam_sql, book_ids)
-    bam_rows = cur.fetchall()
-
-    author_ids: List[str] = []
-    seen_aids = set()
+    cur.execute(author_sql, book_ids)
     book_to_authors: Dict[int, List[Tuple[int, str]]] = {}
-    for r in bam_rows:
+    for r in cur.fetchall():
         bid = _row_val(r, "book_id", 0)
-        aid = _row_val(r, "author_id", 1)
-        role = (_row_val(r, "role", 2) or "").strip()
-        if bid is None or not aid:
+        role = (_row_val(r, "role", 1) or "").strip()
+        name_val = _row_val(r, "name", 2)
+        if bid is None or not name_val:
             continue
-        aid_str = str(aid)
         priority = 0 if role == "" else 1
-        book_to_authors.setdefault(int(bid), []).append((priority, aid_str))
-        if aid_str not in seen_aids:
-            seen_aids.add(aid_str)
-            author_ids.append(aid_str)
+        book_to_authors.setdefault(int(bid), []).append((priority, str(name_val)))
 
-    author_names: Dict[str, str] = {}
-    if author_ids:
-        a_ph = ", ".join(["%s"] * len(author_ids))
-        a_sql = _prepare_sql(
-            f"SELECT author_id, name FROM authors WHERE author_id IN ({a_ph})",
-            db_type,
-        )
-        cur.execute(a_sql, author_ids)
-        for ar in cur.fetchall():
-            aid_val = _row_val(ar, "author_id", 0)
-            name_val = _row_val(ar, "name", 1)
-            if aid_val and name_val:
-                author_names[str(aid_val)] = str(name_val)
-
+    # Fetch genres without SQL filesort and order by votes DESC in Python.
     genre_sql = _prepare_sql(
-        f"SELECT book_id, genres, votes FROM genres WHERE book_id IN ({ph}) ORDER BY votes DESC",
+        f"SELECT book_id, genres, votes FROM genres WHERE book_id IN ({ph})",
         db_type,
     )
     cur.execute(genre_sql, book_ids)
-    book_genres_pos: Dict[int, List[str]] = {}
-    book_genres_all: Dict[int, List[str]] = {}
+    raw_genres: Dict[int, List[Tuple[int, str]]] = {}
     for gr in cur.fetchall():
         bid = _row_val(gr, "book_id", 0)
         gname = _row_val(gr, "genres", 1)
         votes = _row_val(gr, "votes", 2)
         if bid is None or not gname:
             continue
-        bid_int = int(bid)
-        g_str = str(gname)
-        all_list = book_genres_all.setdefault(bid_int, [])
-        if g_str not in all_list:
-            all_list.append(g_str)
-        if votes is None or int(votes) > 0:
-            pos_list = book_genres_pos.setdefault(bid_int, [])
-            if g_str not in pos_list:
-                pos_list.append(g_str)
+        raw_genres.setdefault(int(bid), []).append((int(votes) if votes is not None else 0, str(gname)))
 
     for b in normalized:
         bid = b.get("id")
@@ -676,13 +529,20 @@ def _hydrate_full_books(cur, db_type: str, rows: List[Any]) -> List[Dict[str, An
         bid_int = int(bid)
         links = sorted(book_to_authors.get(bid_int, []), key=lambda x: x[0])
         names: List[str] = []
-        for _, aid in links:
-            nm = author_names.get(aid)
-            if nm and nm not in names:
+        for _, nm in links:
+            if nm not in names:
                 names.append(nm)
         b["author_name"] = ", ".join(names) if names else "Unknown Author"
-        tags = book_genres_pos.get(bid_int) or book_genres_all.get(bid_int) or []
-        b["tags"] = tags
+
+        g_entries = sorted(raw_genres.get(bid_int, []), key=lambda x: x[0], reverse=True)
+        pos_tags: List[str] = []
+        all_tags: List[str] = []
+        for v, g_str in g_entries:
+            if g_str not in all_tags:
+                all_tags.append(g_str)
+            if v > 0 and g_str not in pos_tags:
+                pos_tags.append(g_str)
+        b["tags"] = pos_tags or all_tags
     return normalized
 
 
@@ -718,12 +578,13 @@ def get_books_paginated(
     author: Optional[str] = None,
     format: str = "all",
     language: Optional[List[str]] = None,
+    skip_total: bool = False,
 ) -> Tuple[int, List[Dict[str, Any]]]:
     if _is_full_schema(conn, db_type):
         return _get_books_paginated_full(
             conn, db_type, limit, offset, q=q, category=category,
             min_rating=min_rating, sort=sort, author=author, format=format,
-            language=language,
+            language=language, skip_total=skip_total,
         )
 
     # Truy van danh sach sach co loc va phan trang (schema legacy)
@@ -821,6 +682,7 @@ def _get_books_paginated_full(
     author: Optional[str] = None,
     format: str = "all",
     language: Optional[List[str]] = None,
+    skip_total: bool = False,
 ) -> Tuple[int, List[Dict[str, Any]]]:
     params: List[Any] = []
     where_clauses: List[str] = []
@@ -832,7 +694,7 @@ def _get_books_paginated_full(
             title_clause = ""
             title_params: List[Any] = []
             if db_type == "mysql":
-                ft_q = _ft_boolean_query(q_clean)
+                ft_q = _ft_boolean_query(q_clean) if _has_fulltext(conn, db_type, "books", "title") else ""
                 if ft_q:
                     title_clause = "MATCH(b.title) AGAINST(%s IN BOOLEAN MODE)"
                     title_params.append(ft_q)
@@ -889,15 +751,15 @@ def _get_books_paginated_full(
         where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
         sort_map = {
-            "rating": ("b.average_rating DESC, b.ratings_count DESC", "idx_books_avg_ratings"),
-            "ratings_count": ("b.ratings_count DESC, b.average_rating DESC", "idx_books_ratings_avg"),
-            "bestsellers": ("b.ratings_count DESC, b.average_rating DESC", "idx_books_ratings_avg"),
-            "trending": ("b.ratings_count DESC, b.average_rating DESC", "idx_books_ratings_avg"),
-            "title": ("b.title ASC", ""),
-            "published_year": ("b.publication_year DESC, b.ratings_count DESC", "idx_books_pub_year"),
-            "new_releases": ("b.publication_year DESC, b.ratings_count DESC", "idx_books_pub_year"),
+            "rating": ("b.average_rating DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_avg_ratings"),
+            "ratings_count": ("b.ratings_count DESC, b.average_rating DESC, b.book_id ASC", "idx_books_ratings_avg"),
+            "bestsellers": ("b.ratings_count DESC, b.average_rating DESC, b.book_id ASC", "idx_books_ratings_avg"),
+            "trending": ("b.ratings_count DESC, b.average_rating DESC, b.book_id ASC", "idx_books_ratings_avg"),
+            "title": ("b.title ASC, b.book_id ASC", ""),
+            "published_year": ("b.publication_year DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_pub_year"),
+            "new_releases": ("b.publication_year DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_pub_year"),
         }
-        order_sql, preferred_idx = sort_map.get(sort, ("b.average_rating DESC, b.ratings_count DESC", "idx_books_avg_ratings"))
+        order_sql, preferred_idx = sort_map.get(sort, ("b.average_rating DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_avg_ratings"))
 
         key = _conn_cache_key(conn, db_type)
         only_category = bool(
@@ -905,7 +767,9 @@ def _get_books_paginated_full(
         )
         no_filters = not where_clauses
 
-        if no_filters and key is not None:
+        if skip_total:
+            total = 0  # caller discards it (search); skip the expensive COUNT entirely
+        elif no_filters and key is not None:
             total = get_total_count(conn, db_type)
         elif only_category and key is not None:
             g_tuple = tuple(sorted(matched_genres))
@@ -914,19 +778,21 @@ def _get_books_paginated_full(
                 hit = _GENRE_FILTER_COUNT_CACHE.get(g_cache_key)
             if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
                 total = hit[1]
-            elif len(matched_genres) == 1:
+            else:
+                # Exact COUNT(*) over EXISTS(genres) on 1.3M books exceeds the 5s read
+                # timeout on Aiven; use the cached category summary (upper bound for
+                # multi-genre filters) instead of scanning.
                 summary_rows = get_categories_summary(conn, db_type, limit=50)
                 counts_map = {str(r["category"]): int(r["count"]) for r in summary_rows}
-                total = counts_map.get(matched_genres[0], 0)
+                total = sum(counts_map.get(g, 0) for g in matched_genres)
+                if total <= 0:
+                    total = max(limit + offset, limit)
                 with _TTL_CACHE_LOCK:
                     _GENRE_FILTER_COUNT_CACHE[g_cache_key] = (time.monotonic(), total)
-            else:
-                count_sql = _prepare_sql(f"SELECT COUNT(*) AS total FROM books b {where_sql}", db_type)
-                cur.execute(count_sql, params)
-                res = cur.fetchone()
-                total = int(res["total"] if isinstance(res, dict) else res[0])
-                with _TTL_CACHE_LOCK:
-                    _GENRE_FILTER_COUNT_CACHE[g_cache_key] = (time.monotonic(), total)
+        elif q and db_type == "mysql" and not _has_fulltext(conn, db_type, "books", "title"):
+            # Free-text LIKE count over 1.3M rows exceeds the read timeout; derive an
+            # approximate total from the fetched page instead (set after the SELECT).
+            total = -1
         else:
             count_sql = _prepare_sql(f"SELECT COUNT(*) AS total FROM books b {where_sql}", db_type)
             cur.execute(count_sql, params)
@@ -940,7 +806,7 @@ def _get_books_paginated_full(
             and not (author and author.strip())
         )
         from_clause = f"FROM books b FORCE INDEX ({preferred_idx})" if use_force_idx else "FROM books b"
-        select_head = _FULL_BOOK_SELECT.replace("FROM books b", from_clause)
+        select_head = _LIGHT_BOOK_SELECT.replace("FROM books b", from_clause)
 
         query_sql = _prepare_sql(
             f"""
@@ -953,6 +819,8 @@ def _get_books_paginated_full(
         )
         cur.execute(query_sql, [*params, limit, offset])
         rows = _hydrate_full_books(cur, db_type, cur.fetchall())
+        if total < 0:
+            total = offset + len(rows) + (1 if len(rows) >= limit else 0)
 
     return total, rows
 
@@ -1021,7 +889,7 @@ def search_books(conn, db_type: str, q: str, limit: int) -> List[Dict[str, Any]]
     # Tim kiem sach theo ten hoac tac gia
     if _is_full_schema(conn, db_type):
         _, rows = _get_books_paginated_full(
-            conn, db_type, limit=limit, offset=0, q=q, sort="ratings_count"
+            conn, db_type, limit=limit, offset=0, q=q, sort="ratings_count", skip_total=True
         )
         return rows
 
@@ -1040,27 +908,126 @@ def search_books(conn, db_type: str, q: str, limit: int) -> List[Dict[str, Any]]
         return [_normalize_row(r) for r in cur.fetchall()]
 
 
+def get_id_map(conn, db_type: str, ids: List[int]) -> List[Dict[str, Any]]:
+    """Light id->goodreads_id map in ONE query (no author/genre hydration).
+
+    Hot path for the ML clients: callers only need the mapping, not full books.
+    On the full Goodreads MySQL schema, ``books.book_id`` IS ``goodreads_id``,
+    so we can return the identity map without a cloud round-trip.
+    """
+    ids = [int(i) for i in ids if i is not None]
+    if not ids:
+        return []
+    is_full = _is_full_schema(conn, db_type)
+    if is_full and db_type == "mysql":
+        return [{"id": i, "goodreads_id": i} for i in dict.fromkeys(ids)]
+    placeholders = ", ".join(["%s"] * len(ids))
+    with _cursor(conn) as cur:
+        if is_full:
+            cur.execute(_prepare_sql(f"SELECT book_id AS id, book_id AS goodreads_id FROM books WHERE book_id IN ({placeholders})", db_type), ids)
+        else:
+            cur.execute(_prepare_sql(f"SELECT id, goodreads_id FROM books WHERE id IN ({placeholders})", db_type), ids)
+        return [_normalize_row(r) for r in cur.fetchall()]
+
+
+def get_ids_by_goodreads_ids(conn, db_type: str, goodreads_ids: List[int]) -> Dict[int, int]:
+    """Light goodreads_id -> web id map without hydrating full book rows."""
+    gids = [int(i) for i in goodreads_ids if i is not None]
+    if not gids:
+        return {}
+    is_full = _is_full_schema(conn, db_type)
+    if is_full and db_type == "mysql":
+        return {i: i for i in gids}
+    placeholders = ", ".join(["%s"] * len(gids))
+    with _cursor(conn) as cur:
+        if is_full:
+            cur.execute(_prepare_sql(f"SELECT book_id AS id, book_id AS goodreads_id FROM books WHERE book_id IN ({placeholders})", db_type), gids)
+        else:
+            cur.execute(_prepare_sql(f"SELECT id, goodreads_id FROM books WHERE goodreads_id IN ({placeholders})", db_type), gids)
+        out: Dict[int, int] = {}
+        for r in cur.fetchall():
+            gid = _row_val(r, "goodreads_id", 1)
+            wid = _row_val(r, "id", 0)
+            if gid is not None and wid is not None:
+                out[int(gid)] = int(wid)
+        return out
+
+
+def _book_row_cache_get(key: Tuple[str, str, str], book_id: int) -> Optional[Dict[str, Any]]:
+    now = time.monotonic()
+    with _TTL_CACHE_LOCK:
+        hit = _BOOK_ROW_CACHE.get((*key, book_id))
+    if hit and (now - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
+        return dict(hit[1])
+    return None
+
+
+def _book_row_cache_put(key: Tuple[str, str, str], row: Dict[str, Any]) -> None:
+    bid = row.get("id")
+    if bid is None:
+        return
+    now = time.monotonic()
+    with _TTL_CACHE_LOCK:
+        if len(_BOOK_ROW_CACHE) >= _BOOK_ROW_CACHE_MAX:
+            _BOOK_ROW_CACHE.clear()
+        _BOOK_ROW_CACHE[(*key, int(bid))] = (now, dict(row))
+
+
 def get_books_batch(conn, db_type: str, ids: List[int]) -> List[Dict[str, Any]]:
     # Lay danh sach sach theo danh sach ID
     if not ids:
         return []
     is_full = _is_full_schema(conn, db_type)
-    placeholders = ", ".join(["%s"] * len(ids))
-    with _cursor(conn) as cur:
-        if is_full:
-            sql = _prepare_sql(
-                f"{_FULL_BOOK_SELECT} WHERE b.book_id IN ({placeholders})",
-                db_type,
-            )
-            cur.execute(sql, ids)
-            return _hydrate_full_books(cur, db_type, cur.fetchall())
+    key = _conn_cache_key(conn, db_type) if is_full else None
 
-        sql = _prepare_sql(
-            f"SELECT {_LEGACY_BOOK_COLUMNS} FROM books WHERE id IN ({placeholders})",
-            db_type,
-        )
-        cur.execute(sql, ids)
-        return [_normalize_row(r) for r in cur.fetchall()]
+    cached_rows: Dict[int, Dict[str, Any]] = {}
+    missing_ids: List[int] = []
+    if key is not None:
+        for raw_id in ids:
+            bid = int(raw_id)
+            hit = _book_row_cache_get(key, bid)
+            if hit is not None:
+                cached_rows[bid] = hit
+            elif bid not in missing_ids:
+                missing_ids.append(bid)
+    else:
+        missing_ids = [int(i) for i in ids]
+
+    if missing_ids:
+        placeholders = ", ".join(["%s"] * len(missing_ids))
+        with _cursor(conn) as cur:
+            if is_full:
+                sql = _prepare_sql(
+                    f"{_FULL_BOOK_SELECT} WHERE b.book_id IN ({placeholders})",
+                    db_type,
+                )
+                cur.execute(sql, missing_ids)
+                fetched = _hydrate_full_books(cur, db_type, cur.fetchall())
+            else:
+                sql = _prepare_sql(
+                    f"SELECT {_LEGACY_BOOK_COLUMNS} FROM books WHERE id IN ({placeholders})",
+                    db_type,
+                )
+                cur.execute(sql, missing_ids)
+                fetched = [_normalize_row(r) for r in cur.fetchall()]
+        if key is not None:
+            for row in fetched:
+                _book_row_cache_put(key, row)
+                if row.get("id") is not None:
+                    cached_rows[int(row["id"])] = row
+        else:
+            return fetched
+
+    if key is not None:
+        result: List[Dict[str, Any]] = []
+        seen: set[int] = set()
+        for raw_id in ids:
+            bid = int(raw_id)
+            if bid in cached_rows and bid not in seen:
+                seen.add(bid)
+                result.append(cached_rows[bid])
+        return result
+    return []
 
 
 def get_books_by_goodreads_ids(conn, db_type: str, goodreads_ids: List[int]) -> List[Dict[str, Any]]:
@@ -1083,6 +1050,11 @@ def get_books_by_goodreads_ids(conn, db_type: str, goodreads_ids: List[int]) -> 
 def get_book_by_id(conn, db_type: str, book_id: int) -> Optional[Dict[str, Any]]:
     # Lay thong tin chi tiet mot cuon sach
     is_full = _is_full_schema(conn, db_type)
+    key = _conn_cache_key(conn, db_type) if is_full else None
+    if key is not None:
+        hit = _book_row_cache_get(key, int(book_id))
+        if hit is not None:
+            return hit
     with _cursor(conn) as cur:
         if is_full:
             sql = _prepare_sql(
@@ -1093,7 +1065,10 @@ def get_book_by_id(conn, db_type: str, book_id: int) -> Optional[Dict[str, Any]]
             row = cur.fetchone()
             if not row:
                 return None
-            return _hydrate_full_books(cur, db_type, [row])[0]
+            hydrated = _hydrate_full_books(cur, db_type, [row])[0]
+            if key is not None:
+                _book_row_cache_put(key, hydrated)
+            return hydrated
 
         sql = _prepare_sql(
             f"""
@@ -1256,8 +1231,8 @@ def _get_similar_books_full(
                     _add_candidate(bid)
 
         # 2. Ung vien theo tung genre su dung idx_genres_genre_votes (genres, votes)
-        per_genre_cap = max(limit * 8, 60)
-        for gname in all_target_genres[:6]:
+        per_genre_cap = max(limit * 3, 40)
+        for gname in all_target_genres[:4]:
             cur.execute(
                 _prepare_sql(
                     "SELECT book_id FROM genres WHERE genres = %s AND votes > 0 ORDER BY votes DESC LIMIT %s",
@@ -1284,7 +1259,7 @@ def _get_similar_books_full(
         if not candidate_ids:
             return []
 
-        capped_ids = candidate_ids[:300]
+        capped_ids = candidate_ids[: max(limit * 3, 60)]
         ph = ", ".join(["%s"] * len(capped_ids))
         cur.execute(
             _prepare_sql(f"{_FULL_BOOK_SELECT} WHERE b.book_id IN ({ph})", db_type),
@@ -1308,19 +1283,39 @@ def get_sample_reviews(conn, db_type: str, goodreads_id: int, limit: int) -> Lis
     # Lay cac review mau cho cuon sach
     is_full = _is_full_schema(conn, db_type)
     table_name = "reviews" if is_full else "sample_reviews"
-    sql = _prepare_sql(
-        f"""
-        SELECT review_id, user_id, rating, review_text, date_added
-        FROM {table_name}
-        WHERE book_id = %s
-        ORDER BY date_added DESC
-        LIMIT %s
-        """,
-        db_type,
-    )
-    with _cursor(conn) as cur:
-        cur.execute(sql, [goodreads_id, limit])
-        rows = [_normalize_row(r) for r in cur.fetchall()]
+    if is_full and db_type == "mysql":
+        # Popular books can have 30k+ rows in `reviews`; ORDER BY date_added
+        # forces a filesort that exceeds the 5s read timeout. Fetch a bounded
+        # slice via idx_reviews_book_id (~90ms) and sort in Python.
+        fetch_cap = max(int(limit) * 4, 48)
+        sql = _prepare_sql(
+            f"""
+            SELECT review_id, user_id, rating, review_text, date_added
+            FROM {table_name}
+            WHERE book_id = %s
+            LIMIT %s
+            """,
+            db_type,
+        )
+        with _cursor(conn) as cur:
+            cur.execute(sql, [goodreads_id, fetch_cap])
+            rows = [_normalize_row(r) for r in cur.fetchall()]
+        rows.sort(key=lambda r: str(r.get("date_added") or ""), reverse=True)
+        rows = rows[:limit]
+    else:
+        sql = _prepare_sql(
+            f"""
+            SELECT review_id, user_id, rating, review_text, date_added
+            FROM {table_name}
+            WHERE book_id = %s
+            ORDER BY date_added DESC
+            LIMIT %s
+            """,
+            db_type,
+        )
+        with _cursor(conn) as cur:
+            cur.execute(sql, [goodreads_id, limit])
+            rows = [_normalize_row(r) for r in cur.fetchall()]
     for r in rows:
         dt = r.get("date_added")
         if isinstance(dt, (datetime, date)):
@@ -1339,8 +1334,41 @@ def get_categories_summary(conn, db_type: str, limit: int = 50) -> List[Dict[str
             hit = _CATEGORIES_SUMMARY_CACHE.get(key)
         if hit and (time.monotonic() - hit[0] < _MYSQL_CATALOG_CACHE_TTL):
             return hit[1][:limit]
+        try:
+            from app.core.redis_client import cache_get_json
+            rcached = cache_get_json(f"catalog:categories_summary:{key}")
+            if isinstance(rcached, list) and rcached:
+                with _TTL_CACHE_LOCK:
+                    _CATEGORIES_SUMMARY_CACHE[key] = (time.monotonic(), rcached)
+                with _SCHEMA_CACHE_LOCK:
+                    if key not in _DISTINCT_GENRES_CACHE:
+                        _DISTINCT_GENRES_CACHE[key] = [str(r["category"]) for r in rcached if r.get("category")]
+                return rcached[:limit]
+        except Exception:
+            pass
 
-    if is_full:
+    if is_full and db_type == "mysql":
+        # Full-table GROUP BY over 3.4M rows in `genres` exceeds the 5s read_timeout.
+        # Aggregate genres over the top 20k most-rated books via idx_books_ratings_avg
+        # + PRIMARY(book_id, genres); fast (<500ms) and cached in Redis for 24h.
+        sql = _prepare_sql(
+            """
+            SELECT g.genres AS category, COUNT(*) AS count
+            FROM (
+                SELECT book_id
+                FROM books FORCE INDEX (idx_books_ratings_avg)
+                ORDER BY ratings_count DESC
+                LIMIT 20000
+            ) b
+            JOIN genres g ON g.book_id = b.book_id
+            WHERE g.votes > 0
+            GROUP BY g.genres
+            ORDER BY count DESC
+            LIMIT %s
+            """,
+            db_type,
+        )
+    elif is_full:
         sql = _prepare_sql(
             """
             SELECT genres AS category, COUNT(*) AS count
@@ -1373,6 +1401,11 @@ def get_categories_summary(conn, db_type: str, limit: int = 50) -> List[Dict[str
         with _SCHEMA_CACHE_LOCK:
             if key not in _DISTINCT_GENRES_CACHE and rows:
                 _DISTINCT_GENRES_CACHE[key] = [str(r["category"]) for r in rows if r.get("category")]
+        try:
+            from app.core.redis_client import cache_set_json
+            cache_set_json(f"catalog:categories_summary:{key}", rows, 86400)
+        except Exception:
+            pass
         return rows[:limit]
     return rows
 
@@ -1482,25 +1515,76 @@ def get_popular_authors(conn, db_type: str, limit: int = 12) -> List[Dict[str, A
                 cur.execute(sql_any, [fetch_limit])
                 author_rows = [_normalize_row(r) for r in cur.fetchall()]
 
+            # Batch: fetch every author's books in ONE JOIN query, group in Python.
+            author_ids = [
+                str(ar.get("author_id") or "").strip()
+                for ar in author_rows
+                if str(ar.get("author_id") or "").strip() and str(ar.get("author_name") or "").strip()
+            ]
+            by_author: dict[str, list] = {aid: [] for aid in author_ids}
+            if author_ids:
+                a_ph = ", ".join(["%s"] * len(author_ids))
+                # Top-4 books per author via window function over the 2000 most-rated
+                # books: avoids scanning/hydrating every book of prolific authors.
+                top_sql = _prepare_sql(
+                    f"""
+                    SELECT t.author_id, t.book_id
+                    FROM (
+                        SELECT bam.author_id AS author_id, b.book_id AS book_id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY bam.author_id
+                                   ORDER BY b.ratings_count DESC, b.average_rating DESC
+                               ) AS rn
+                        FROM (
+                            SELECT book_id, ratings_count, average_rating
+                            FROM books {force_idx}
+                            ORDER BY ratings_count DESC, average_rating DESC
+                            LIMIT 2000
+                        ) b
+                        JOIN book_authors_map bam ON bam.book_id = b.book_id
+                        WHERE bam.author_id IN ({a_ph})
+                    ) t
+                    WHERE t.rn <= 4
+                    """,
+                    db_type,
+                )
+                cur.execute(top_sql, author_ids)
+                links = [
+                    (str(_row_val(r, "author_id", 0) or "").strip(), _row_val(r, "book_id", 1))
+                    for r in cur.fetchall()
+                ]
+                top_book_ids = list({int(b) for _, b in links if b is not None})
+                if top_book_ids:
+                    b_ph = ", ".join(["%s"] * len(top_book_ids))
+                    book_sql = _prepare_sql(
+                        f"""
+                        SELECT b.book_id AS id, b.book_id AS goodreads_id, b.title AS title,
+                               NULL AS author_name, '' AS description, b.image_url AS cover_url,
+                               b.isbn AS isbn, b.isbn13 AS isbn13, b.publication_year AS published_year,
+                               b.num_pages AS pages, b.language_code AS language, b.average_rating AS rating,
+                               b.ratings_count AS ratings_count, b.publisher AS publisher, NULL AS tags,
+                               NULL AS trending_rank, NULL AS price
+                        FROM books b
+                        WHERE b.book_id IN ({b_ph})
+                        """,
+                        db_type,
+                    )
+                    cur.execute(book_sql, top_book_ids)
+                    row_by_id = {
+                        int(r["id"]): r
+                        for r in _hydrate_full_books(cur, db_type, cur.fetchall())
+                        if r.get("id") is not None
+                    }
+                    for aid, bid in links:
+                        row = row_by_id.get(int(bid)) if bid is not None else None
+                        if row is not None and aid in by_author and len(by_author[aid]) < 4:
+                            by_author[aid].append(row)
             for ar in author_rows:
                 aid = str(ar.get("author_id") or "").strip()
                 aname = str(ar.get("author_name") or "").strip()
                 if not aid or not aname:
                     continue
-                cur.execute(
-                    _prepare_sql(
-                        f"""
-                        {_FULL_BOOK_SELECT}
-                        JOIN book_authors_map bam ON bam.book_id = b.book_id
-                        WHERE bam.author_id = %s
-                        ORDER BY b.ratings_count DESC, b.average_rating DESC
-                        LIMIT 4
-                        """,
-                        db_type,
-                    ),
-                    [aid],
-                )
-                sample_books = _hydrate_full_books(cur, db_type, cur.fetchall())
+                sample_books = by_author.get(aid, [])
                 items.append(
                     {
                         "author_name": aname,

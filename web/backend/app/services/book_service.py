@@ -5,8 +5,15 @@ import time
 from typing import Any, List, Optional
 
 from app.core.config import settings
-from app.core.redis_client import cache_get_json, cache_set_json
+from app.core.database import get_conn
+from app.core.redis_client import (
+    cache_get_json,
+    cache_mget_json,
+    cache_mset_json,
+    cache_set_json,
+)
 from app.schemas.book import Book
+import app.repositories.book_repo as repo
 
 _trending_cache_lock = threading.Lock()
 _trending_cache: dict[int, tuple[float, list[Book]]] = {}
@@ -228,3 +235,75 @@ def set_cached_trending(limit: int, books: List[Book]) -> None:
     cache_set_json(f"trending:{limit}", payload, settings.TRENDING_CACHE_TTL_SECONDS)
     with _trending_cache_lock:
         _trending_cache[limit] = (time.monotonic(), books)
+
+
+def get_books_by_ids_cached(book_ids: List[int]) -> dict[int, dict[str, Any]]:
+    """Fetch formatted book dicts for numeric IDs, reading Redis book:detail:{id} first.
+
+    Only cache-missed IDs hit MySQL (in chunks of 100); newly fetched books are
+    written back to Redis in a single pipelined batch.
+    """
+    unique_ids: list[int] = []
+    seen: set[int] = set()
+    for raw_id in book_ids:
+        try:
+            bid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if bid < 0 or bid in seen:
+            continue
+        seen.add(bid)
+        unique_ids.append(bid)
+
+    if not unique_ids:
+        return {}
+
+    ttl = settings.BOOK_DETAIL_CACHE_TTL_SECONDS
+    by_id: dict[int, dict[str, Any]] = {}
+    missing_ids: list[int] = []
+
+    if ttl > 0:
+        keys = [f"book:detail:{bid}" for bid in unique_ids]
+        cached_map = cache_mget_json(keys)
+        for bid, key in zip(unique_ids, keys):
+            val = cached_map.get(key)
+            if isinstance(val, dict) and val.get("id") is not None:
+                by_id[bid] = val
+            else:
+                missing_ids.append(bid)
+    else:
+        missing_ids = unique_ids
+
+    if missing_ids:
+        rows: list[dict[str, Any]] = []
+        db_type, conn = get_conn()
+        try:
+            for i in range(0, len(missing_ids), 100):
+                chunk = missing_ids[i : i + 100]
+                rows.extend(repo.get_books_batch(conn, db_type, chunk))
+        finally:
+            conn.close()
+
+        to_cache: dict[str, Any] = {}
+        for row in rows:
+            try:
+                formatted = Book(**format_book(row)).model_dump()
+            except Exception:
+                formatted = format_book(row)
+            rid = formatted.get("id")
+            if rid is None:
+                continue
+            rid_int = int(rid)
+            by_id[rid_int] = formatted
+            if ttl > 0:
+                to_cache[f"book:detail:{rid_int}"] = formatted
+
+        if to_cache and ttl > 0:
+            cache_mset_json(to_cache, ttl)
+
+    return by_id
+
+
+def get_book_by_id_cached(book_id: int) -> Optional[dict[str, Any]]:
+    """Fetch a single formatted book dict using the shared book:detail:{id} cache."""
+    return get_books_by_ids_cached([book_id]).get(int(book_id))

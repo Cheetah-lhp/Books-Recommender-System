@@ -7,15 +7,20 @@ import { normalizeBook } from "@/features/books/api";
 import { amazonRecsQuery, popularAuthorsQuery } from "@/features/books/queries";
 import type {
   Book,
-  BrowsingHistoryResponse,
+    BrowsingHistoryResponse,
   FollowedAuthor,
 } from "@/features/books/types";
 import { authFetch } from "@/lib/auth-api";
 import { EMPTY_PROFILE, type RecommendationProfile } from "@/lib/preferences";
-import { getForYou, getWhyThisBook } from "@/lib/recommend.functions";
+import { getForYou } from "@/lib/recommend.functions";
 
 export type RecommendedBook = Book & { why: string };
 export type RecommendationSection = { key: string; title: string; books: RecommendedBook[] };
+
+/** Single source of truth for the For You query key (languages included). */
+export function forYouQueryKey(userId: string | null, languages: string[] = []) {
+  return ["for-you", userId, languages] as const;
+}
 
 const SESSION_ID_STORAGE_KEY = "brs_session_id";
 
@@ -49,7 +54,7 @@ export function useRecordBookView(bookId: string | undefined) {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (sessionId) headers["X-Session-ID"] = sessionId;
 
-    void authFetch("/api/recommendations/events/view", {
+    void authFetch("/api/recommendations/events/weak", {
       method: "POST",
       headers,
       body: JSON.stringify({ book_id: normalizedId }),
@@ -57,6 +62,9 @@ export function useRecordBookView(bookId: string | undefined) {
       .then((res) => {
         if (res.ok) {
           void qc.invalidateQueries({ queryKey: ["browsing-history"] });
+          // Deliberately no ["session-recs"] invalidation: refetching
+          // after every view re-runs the session model per page view.
+          // The query's staleTime + backend SWR cover freshness instead.
         }
       })
       .catch(() => {
@@ -99,6 +107,62 @@ export function useBrowsingHistory(limit = 12) {
       }
     },
     staleTime: 60 * 1000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export type SessionRecommendations = {
+  books: RecommendedBook[];
+  mode: string;
+  degraded: boolean;
+};
+
+const EMPTY_SESSION_RECS: SessionRecommendations = { books: [], mode: "empty", degraded: false };
+
+/**
+ * "Next in your session": Co-visitation + SASRec (RRF) over the ordered events the backend logged.
+ * Returns an empty list (never throws) when the session is empty or the model is unavailable.
+ */
+export function useSessionRecommendations(limit = 20) {
+  const safeLimit = Math.min(50, Math.max(1, limit));
+  return useQuery({
+    queryKey: ["session-recs", safeLimit],
+    enabled: typeof window !== "undefined",
+    queryFn: async (): Promise<SessionRecommendations> => {
+      try {
+        const sessionId = getOrCreateSessionId();
+        const headers: Record<string, string> = { "content-type": "application/json" };
+        if (sessionId) headers["X-Session-ID"] = sessionId;
+        const res = await authFetch("/api/recommendations/session", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ limit: safeLimit }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok) return EMPTY_SESSION_RECS;
+        const raw = (await res.json()) as {
+          books?: unknown;
+          meta?: { mode?: string; degraded?: boolean };
+        };
+        const books = Array.isArray(raw.books)
+          ? raw.books
+              .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
+              .map((b) => ({
+                ...normalizeBook(b),
+                why: typeof b["why"] === "string" ? (b["why"] as string) : "",
+              }))
+          : [];
+        return {
+          books,
+          mode: raw.meta?.mode ?? "hybrid",
+          degraded: Boolean(raw.meta?.degraded),
+        };
+      } catch {
+        return EMPTY_SESSION_RECS;
+      }
+    },
+    staleTime: 60 * 1000,
+    refetchOnWindowFocus: false,
   });
 }
 
@@ -193,6 +257,7 @@ export function useRecommendationProfile(userId: string | null) {
 
 export function useSaveRecommendationProfile(userId: string | null) {
   const qc = useQueryClient();
+  const fetchForYou = useServerFn(getForYou);
   return useMutation({
     mutationFn: async (patch: Partial<Omit<RecommendationProfile, "user_id">>) => {
       if (!userId) throw new Error("You need an account to save preferences.");
@@ -214,7 +279,14 @@ export function useSaveRecommendationProfile(userId: string | null) {
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["recommendation-profile", userId] });
-      void qc.invalidateQueries({ queryKey: ["for-you"] });
+      // Warm the next For You fetch instead of forcing a refetch storm.
+      if (userId) {
+        void qc.prefetchQuery({
+          queryKey: forYouQueryKey(userId),
+          queryFn: () => fetchForYou({ data: undefined }),
+          staleTime: 60 * 1000,
+        });
+      }
     },
   });
 }
@@ -226,7 +298,7 @@ export function useForYou(userId: string | null, temporaryLanguages: string[] = 
       ? navigator.languages?.join(",") || navigator.language || undefined
       : undefined;
   return useQuery({
-    queryKey: ["for-you", userId, temporaryLanguages],
+    queryKey: forYouQueryKey(userId, temporaryLanguages),
     enabled: Boolean(userId),
     queryFn: async (): Promise<{ sections: RecommendationSection[]; hasProfile: boolean }> => {
       return (await fetchForYou({
@@ -239,23 +311,39 @@ export function useForYou(userId: string | null, temporaryLanguages: string[] = 
         hasProfile: boolean;
       };
     },
+    staleTime: 60 * 1000,
+    refetchOnWindowFocus: false,
   });
 }
 
 export function useWhyThisBook(userId: string | null, bookId: string) {
-  const ask = useServerFn(getWhyThisBook);
+  const qc = useQueryClient();
   return useQuery({
     queryKey: ["why-book", userId, bookId],
     enabled: Boolean(userId && bookId),
     queryFn: async (): Promise<string | null> => {
-      const res = (await ask({ data: { bookId } })) as { why: string | null };
-      return res.why;
+      // Read from the already-fetched For You sections instead of a
+      // second server round-trip that recomputes the full ranking.
+      // Prefix match: the active query may carry a language filter.
+      const matches = qc.getQueriesData<{
+        sections: RecommendationSection[];
+      }>({ queryKey: ["for-you", userId] });
+      for (const [, forYou] of matches) {
+        if (!forYou) continue;
+        for (const section of forYou.sections ?? []) {
+          for (const book of section.books ?? []) {
+            if (String(book.id) === bookId) return book.why ?? null;
+          }
+        }
+      }
+      return null;
     },
   });
 }
 
 export function useRecommendationFeedback(userId: string | null) {
   const qc = useQueryClient();
+  const fetchForYou = useServerFn(getForYou);
   return useMutation({
     mutationFn: async (input: { bookId: string; feedback: "good" | "not_for_me"; reason?: string }) => {
       if (!userId) throw new Error("Sign in to send feedback.");
@@ -268,7 +356,13 @@ export function useRecommendationFeedback(userId: string | null) {
     },
     onSuccess: () => {
       toast.success("Thanks — your recommendations will improve.");
-      void qc.invalidateQueries({ queryKey: ["for-you"] });
+      if (userId) {
+        void qc.prefetchQuery({
+          queryKey: forYouQueryKey(userId),
+          queryFn: () => fetchForYou({ data: undefined }),
+          staleTime: 60 * 1000,
+        });
+      }
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -276,6 +370,7 @@ export function useRecommendationFeedback(userId: string | null) {
 
 export function useNotInterested(userId: string | null) {
   const qc = useQueryClient();
+  const fetchForYou = useServerFn(getForYou);
   return useMutation({
     mutationFn: async (bookId: string) => {
       if (!userId) throw new Error("Sign in to hide books.");
@@ -288,7 +383,13 @@ export function useNotInterested(userId: string | null) {
     },
     onSuccess: () => {
       toast.success("Hidden from your recommendations.");
-      void qc.invalidateQueries({ queryKey: ["for-you"] });
+      if (userId) {
+        void qc.prefetchQuery({
+          queryKey: forYouQueryKey(userId),
+          queryFn: () => fetchForYou({ data: undefined }),
+          staleTime: 60 * 1000,
+        });
+      }
     },
     onError: (e: Error) => toast.error(e.message),
   });

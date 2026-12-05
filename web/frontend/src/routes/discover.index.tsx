@@ -6,6 +6,7 @@ import { useRef, useState } from "react";
 import { AppShell } from "@/components/readora/AppShell";
 import { BookCard, BookCover, SectionHeader } from "@/components/readora/BookCard";
 import { BookCarousel } from "@/components/readora/BookCarousel";
+import { NextInSession } from "@/components/readora/NextInSession";
 import { Rating } from "@/components/readora/Rating";
 import { Button } from "@/components/ui/button";
 import {
@@ -197,6 +198,8 @@ function DiscoverPage() {
           ))}
         </div>
       ) : null}
+
+      <NextInSession className="mb-8" />
 
       {/* Keep Browsing & Inspired by browsing history */}
       {keepBrowsing.length > 0 ? (

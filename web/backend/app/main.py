@@ -4,6 +4,8 @@ Routers -> Services / Repositories -> Database Pool / SQLAlchemy
 """
 
 import logging
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 
@@ -29,6 +31,27 @@ from app.routers import (
 logger = logging.getLogger("brs.api")
 
 
+def _purge_session_events_once() -> None:
+    try:
+        from app.db.session import SessionLocal
+        from app.services.session_recommender import purge_old_events
+
+        db = SessionLocal()
+        try:
+            purge_old_events(db, force=True)
+        finally:
+            db.close()
+    except Exception:
+        logger.exception("session_events startup purge failed")
+
+
+def _session_purge_loop() -> None:
+    """Hourly retention in the background (append_event no longer purges)."""
+    while True:
+        time.sleep(3600.0)
+        _purge_session_events_once()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
@@ -38,6 +61,8 @@ async def lifespan(app: FastAPI):
         conn.close()
     except Exception as e:
         print(f"[BRS API] Canh bao ket noi CSDL: {e}")
+    _purge_session_events_once()
+    threading.Thread(target=_session_purge_loop, name="session-purge", daemon=True).start()
     yield
     close_pool()
 

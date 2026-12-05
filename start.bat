@@ -37,12 +37,18 @@ set "FRONTEND_PORT=3000"
 set "BACKEND_PORT=8000"
 set "DOCKER_FRONTEND_PORT=3001"
 set "NGINX_PORT=8090"
+set "PREWARM_ENABLED=1"
+set "PREWARM_LIMIT=300"
+set "PREWARM_CONCURRENCY=1"
 if exist ".env" (
     for /f "usebackq eol=# tokens=1,* delims==" %%A in (".env") do (
         if "%%A"=="FRONTEND_PORT" if not "%%B"=="" set "FRONTEND_PORT=%%B"
         if "%%A"=="BACKEND_PORT" if not "%%B"=="" set "BACKEND_PORT=%%B"
         if "%%A"=="DOCKER_FRONTEND_PORT" if not "%%B"=="" set "DOCKER_FRONTEND_PORT=%%B"
         if "%%A"=="NGINX_PORT" if not "%%B"=="" set "NGINX_PORT=%%B"
+        if "%%A"=="PREWARM_ENABLED" if not "%%B"=="" set "PREWARM_ENABLED=%%B"
+        if "%%A"=="PREWARM_LIMIT" if not "%%B"=="" set "PREWARM_LIMIT=%%B"
+        if "%%A"=="PREWARM_CONCURRENCY" if not "%%B"=="" set "PREWARM_CONCURRENCY=%%B"
     )
 )
 
@@ -51,14 +57,25 @@ set "FRONTEND_PORT=%FRONTEND_PORT:"=%"
 set "BACKEND_PORT=%BACKEND_PORT:"=%"
 set "DOCKER_FRONTEND_PORT=%DOCKER_FRONTEND_PORT:"=%"
 set "NGINX_PORT=%NGINX_PORT:"=%"
+set "PREWARM_ENABLED=%PREWARM_ENABLED:"=%"
+set "PREWARM_LIMIT=%PREWARM_LIMIT:"=%"
+set "PREWARM_CONCURRENCY=%PREWARM_CONCURRENCY:"=%"
 set "FRONTEND_PORT=%FRONTEND_PORT:'=%"
 set "BACKEND_PORT=%BACKEND_PORT:'=%"
 set "DOCKER_FRONTEND_PORT=%DOCKER_FRONTEND_PORT:'=%"
 set "NGINX_PORT=%NGINX_PORT:'=%"
+set "PREWARM_ENABLED=%PREWARM_ENABLED:'=%"
+set "PREWARM_LIMIT=%PREWARM_LIMIT:'=%"
+set "PREWARM_CONCURRENCY=%PREWARM_CONCURRENCY:'=%"
 for /f "tokens=* delims= " %%i in ("%FRONTEND_PORT%") do set "FRONTEND_PORT=%%i"
 for /f "tokens=* delims= " %%i in ("%BACKEND_PORT%") do set "BACKEND_PORT=%%i"
 for /f "tokens=* delims= " %%i in ("%DOCKER_FRONTEND_PORT%") do set "DOCKER_FRONTEND_PORT=%%i"
 for /f "tokens=* delims= " %%i in ("%NGINX_PORT%") do set "NGINX_PORT=%%i"
+for /f "tokens=* delims= " %%i in ("%PREWARM_ENABLED%") do set "PREWARM_ENABLED=%%i"
+for /f "tokens=* delims= " %%i in ("%PREWARM_LIMIT%") do set "PREWARM_LIMIT=%%i"
+for /f "tokens=* delims= " %%i in ("%PREWARM_CONCURRENCY%") do set "PREWARM_CONCURRENCY=%%i"
+if "%PREWARM_LIMIT%"=="" set "PREWARM_LIMIT=300"
+if "%PREWARM_CONCURRENCY%"=="" set "PREWARM_CONCURRENCY=1"
 
 echo [1/3] Build va khoi chay Redis, Recommender, Backend, Frontend, Nginx qua Docker (MySQL dung cloud tu .env)...
 docker compose up -d --build --wait redis recommender backend frontend nginx
@@ -89,6 +106,13 @@ echo.
 
 echo [3/3] Dang mo trinh duyet...
 start "" "%APP_URL%"
+
+rem Lam am Redis cache o nen (khong block mo browser, khong lam hong startup neu prewarm fail).
+if /i "%PREWARM_ENABLED%"=="1" if not "%PREWARM_LIMIT%"=="0" (
+    echo Dang lam am Redis cache o nen ^(limit=%PREWARM_LIMIT% concurrency=%PREWARM_CONCURRENCY%^)...
+    docker compose exec -d backend python scripts/prewarm_cache.py --limit %PREWARM_LIMIT% --concurrency %PREWARM_CONCURRENCY% >nul 2>&1
+    if errorlevel 1 echo Canh bao: khong khoi dong duoc tien trinh pre-warm ^(web van chay binh thuong^).
+)
 
 echo Cac container dang chay ngam trong Docker.
 echo - Xem log:       docker compose logs -f backend frontend (hoac start.bat logs)

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { BookOpen } from "lucide-react";
 
@@ -8,14 +8,42 @@ import { formatPrice, getDeterministicBasePrice } from "@/lib/ecommerce";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-export function BookCover({
+function openLibraryCover(
+  isbn13?: string | null,
+  isbn?: string | null,
+): string | null {
+  const clean = (v?: string | null) => (v ?? "").replace(/[^0-9Xx]/g, "");
+  const cand = clean(isbn13) || clean(isbn);
+  return cand ? `https://covers.openlibrary.org/b/isbn/${cand}-L.jpg` : null;
+}
+
+export const BookCover = memo(function BookCover({
   book,
   className,
 }: {
-  book: Pick<Book, "title" | "cover_url">;
+  book: Pick<Book, "title" | "cover_url" | "isbn" | "isbn13">;
   className?: string | undefined;
 }) {
-  const [hasError, setHasError] = useState(false);
+  // Source chain: catalog cover_url -> Open Library by ISBN -> placeholder.
+  // List cards cannot afford a backend resolve per card, so a dead primary
+  // (e.g. an Open Library id URL that times out) falls through to the ISBN
+  // URL instead of jumping straight to the placeholder. Goodreads "nophoto"
+  // placeholder URLs are skipped so they never mask the fallback attempt.
+  const sources = useMemo(() => {
+    const out: string[] = [];
+    const primary = book.cover_url?.trim() ?? "";
+    if (primary && !primary.toLowerCase().includes("nophoto")) {
+      out.push(primary);
+    }
+    const fallback = openLibraryCover(book.isbn13, book.isbn);
+    if (fallback && !out.includes(fallback)) {
+      out.push(fallback);
+    }
+    return out;
+  }, [book.cover_url, book.isbn, book.isbn13]);
+  const [sourceIndex, setSourceIndex] = useState(0);
+  useEffect(() => setSourceIndex(0), [book.cover_url, book.isbn, book.isbn13]);
+  const src = sources[sourceIndex] ?? null;
   return (
     <div
       className={cn(
@@ -23,13 +51,17 @@ export function BookCover({
         className,
       )}
     >
-      {book.cover_url && !hasError ? (
+      {src ? (
         <img
-          src={book.cover_url}
+          key={src}
+          src={src}
           alt={book.title}
+          width={200}
+          height={300}
+          decoding="async"
           loading="lazy"
           referrerPolicy="no-referrer"
-          onError={() => setHasError(true)}
+          onError={() => setSourceIndex((prev) => prev + 1)}
           className="h-full w-full object-cover"
         />
       ) : (
@@ -39,9 +71,9 @@ export function BookCover({
       )}
     </div>
   );
-}
+});
 
-export function BookCard({
+export const BookCard = memo(function BookCard({
   book,
   className,
   formatBadge,
@@ -164,7 +196,7 @@ export function BookCard({
       </div>
     </div>
   );
-}
+});
 
 export function SectionHeader({
   title,

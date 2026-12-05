@@ -24,8 +24,27 @@ def _normalize(values: np.ndarray, available: np.ndarray) -> np.ndarray:
     return result
 
 
+def _topk_indices(values: np.ndarray, k: int) -> np.ndarray:
+    """Indices of the k largest values (unsorted pool use only)."""
+    if k <= 0:
+        return np.empty(0, dtype=int)
+    if k >= len(values):
+        return np.argsort(-values)
+    idx = np.argpartition(-values, k - 1)[:k]
+    return idx[np.argsort(-values[idx])]
+
+
+_TERMS_CACHE: dict[str, set[str]] = {}
+
+
 def _terms(value: str) -> set[str]:
-    return set(re.findall(r"\w+", value.lower().replace("non-fiction", "nonfiction"))) - {"and"}
+    cached = _TERMS_CACHE.get(value)
+    if cached is not None:
+        return cached
+    result = set(re.findall(r"\w+", value.lower().replace("non-fiction", "nonfiction"))) - {"and"}
+    if len(_TERMS_CACHE) < 5000:
+        _TERMS_CACHE[value] = result
+    return result
 
 
 class DemoRecommender:
@@ -117,12 +136,14 @@ class DemoRecommender:
             indices.extend(vector_indices)
             values.extend(vector["values"])
             offsets.append(len(indices))
+        # float32 halves the memory bandwidth of every per-request
+        # ``features @ profile`` / ``factors @ user`` matvec.
         self.features = sparse.csr_matrix(
             (values, indices, offsets),
             shape=(len(self.items), int(self.manifest["num_features"])),
-        )
+        ).astype(np.float32, copy=False)
         rank = int(self.manifest["als"]["rank"])
-        self.factors = np.zeros((len(self.items), rank), dtype=float)
+        self.factors = np.zeros((len(self.items), rank), dtype=np.float32)
         self.has_factor = np.zeros(len(self.items), dtype=bool)
         for row in ds.dataset(bundle / "als_items", format="parquet").to_table().to_pylist():
             position = self.positions.get(row["id"])
@@ -135,6 +156,15 @@ class DemoRecommender:
         self.pop_candidate_count = int(hybrid.get("popularity_candidates", 100))
         self.content_candidate_count = int(self.manifest.get("content_candidates", 300))
         self.als_candidate_count = int(self.manifest.get("als_candidates", 300))
+        self.pop_order = np.argsort(-self.popularity)  # precomputed, not per-request
+        self.item_genres: list[list[set[str]]] = [[_terms(g) for g in row["genres"]] for row in self.items]
+        # Inverted index term -> item positions so the no-seed genre
+        # path only touches matching items instead of scanning all items.
+        self.genre_positions: dict[str, list[int]] = {}
+        for position, tag_sets in enumerate(self.item_genres):
+            for tag_set in tag_sets:
+                for term in tag_set:
+                    self.genre_positions.setdefault(term, []).append(position)
 
     def _resolve_browser_languages(self, browser_langs: list[str]) -> list[str]:
         if not self.available_languages:
@@ -255,17 +285,17 @@ class DemoRecommender:
         user_als: np.ndarray | None = None
         if seeds:
             seed_positions = np.array(list(seeds))
-            weights = np.array(list(seeds.values()))
-            profile = np.asarray(self.features[seed_positions].T @ weights).ravel()
+            weights = np.array(list(seeds.values()), dtype=np.float64)
+            profile = np.asarray(self.features[seed_positions].T @ weights.astype(np.float32)).ravel()
             norm = np.linalg.norm(profile)
             if norm:
-                content_profile = profile / norm
+                content_profile = (profile / norm).astype(np.float32)
             factor_mask = self.has_factor[seed_positions]
             if factor_mask.any():
-                factors = self.factors[seed_positions[factor_mask]]
+                factors = self.factors[seed_positions[factor_mask]].astype(np.float64)
                 confidence_extra = float(self.manifest["als"]["alpha"]) * weights[factor_mask]
                 reg = float(self.manifest["als"]["reg_param"]) * len(factors)
-                matrix = self.gram + (factors.T * confidence_extra) @ factors
+                matrix = self.gram.astype(np.float64) + (factors.T * confidence_extra) @ factors
                 matrix += np.eye(matrix.shape[0]) * max(reg, 1e-6)
                 rhs = factors.T @ (1.0 + confidence_extra)
                 user_als = np.linalg.solve(matrix, rhs)
@@ -287,8 +317,7 @@ class DemoRecommender:
 
         if not candidates:
             pool: set[int] = set()
-            pop_order = np.argsort(-self.popularity)
-            for p in pop_order:
+            for p in self.pop_order:
                 pos = int(p)
                 if pos in excluded or not language_allowed[pos]:
                     continue
@@ -297,34 +326,43 @@ class DemoRecommender:
                     break
 
             if content_profile is not None:
-                content_all = np.asarray(self.features @ content_profile).ravel().copy()
+                content_all = np.asarray(self.features @ content_profile).ravel()
                 if excluded:
                     content_all[list(excluded)] = -np.inf
                 content_all[~language_allowed] = -np.inf
-                for p in np.argsort(-content_all)[: self.content_candidate_count]:
+                for p in _topk_indices(content_all, self.content_candidate_count):
                     if np.isfinite(content_all[p]):
                         pool.add(int(p))
 
             if user_als is not None:
-                als_all = (self.factors @ user_als).copy()
+                als_all = self.factors @ user_als
                 als_all[~self.has_factor] = -np.inf
                 if excluded:
                     als_all[list(excluded)] = -np.inf
                 als_all[~language_allowed] = -np.inf
-                for p in np.argsort(-als_all)[: self.als_candidate_count]:
+                for p in _topk_indices(als_all, self.als_candidate_count):
                     if np.isfinite(als_all[p]):
                         pool.add(int(p))
 
             if not seeds:
                 desired = [_terms(g) for g in preferences.get("genres", [])]
                 if desired:
+                    # Same scoring as the old full scan (one point per
+                    # desired-genre/tag-set pair sharing a term), but only
+                    # items reachable through the inverted index can score
+                    # above zero, so the rest are never touched.
                     genre_scores = np.zeros(len(self.items))
-                    for i, item in enumerate(self.items):
+                    candidate_positions: set[int] = set()
+                    for wanted in desired:
+                        for term in wanted:
+                            candidate_positions.update(self.genre_positions.get(term, ()))
+                    for i in candidate_positions:
                         if i in excluded or not language_allowed[i]:
                             continue
-                        tags = [_terms(g) for g in item["genres"]]
-                        genre_scores[i] = sum(bool(wanted & tag) for wanted in desired for tag in tags)
-                    for p in np.argsort(-genre_scores)[: self.content_candidate_count]:
+                        genre_scores[i] = sum(
+                            bool(wanted & tag) for wanted in desired for tag in self.item_genres[i]
+                        )
+                    for p in _topk_indices(genre_scores, self.content_candidate_count):
                         if genre_scores[p] > 0:
                             pool.add(int(p))
 
@@ -356,7 +394,7 @@ class DemoRecommender:
         elif not seeds:
             desired = [_terms(g) for g in preferences.get("genres", [])]
             for i, p in enumerate(candidate_positions):
-                tags = [_terms(g) for g in self.items[p]["genres"]]
+                tags = self.item_genres[p]
                 content[i] = sum(bool(wanted & tag) for wanted in desired for tag in tags)
 
         options = self.manifest["hybrid"]

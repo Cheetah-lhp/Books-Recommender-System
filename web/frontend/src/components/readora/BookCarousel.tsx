@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import useEmblaCarousel from "embla-carousel-react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -44,25 +44,30 @@ export function BookCarousel({
   className,
 }: BookCarouselProps) {
   const { t, dir } = useI18n();
-  const [emblaRef, emblaApi] = useEmblaCarousel({
-    align: "start",
-    slidesToScroll: "auto",
-    containScroll: "trimSnaps",
-    direction: dir,
-  });
+  const options = useMemo(
+    () => ({ align: "start" as const, slidesToScroll: "auto" as const, containScroll: "trimSnaps" as const, direction: dir }),
+    [dir],
+  );
+  const [emblaRef, emblaApi] = useEmblaCarousel(options);
 
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(() => Math.max(1, Math.ceil(books.length / 5)));
   const [canPrev, setCanPrev] = useState(false);
   const [canNext, setCanNext] = useState(books.length > 1);
 
+  const syncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncPagination = useCallback(() => {
     if (!emblaApi) return;
-    const snaps = emblaApi.scrollSnapList();
-    setTotalPages(Math.max(1, snaps.length));
-    setCurrentPage(emblaApi.selectedScrollSnap() + 1);
-    setCanPrev(emblaApi.canScrollPrev());
-    setCanNext(emblaApi.canScrollNext());
+    if (syncTimer.current) return; // debounce: coalesce scroll/select bursts
+    syncTimer.current = setTimeout(() => {
+      syncTimer.current = null;
+      if (!emblaApi) return;
+      const snaps = emblaApi.scrollSnapList();
+      setTotalPages(Math.max(1, snaps.length));
+      setCurrentPage(emblaApi.selectedScrollSnap() + 1);
+      setCanPrev(emblaApi.canScrollPrev());
+      setCanNext(emblaApi.canScrollNext());
+    }, 60);
   }, [emblaApi]);
 
   useEffect(() => {

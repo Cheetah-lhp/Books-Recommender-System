@@ -26,7 +26,7 @@ signals:
   read: 2.0
   reviewed: 2.0
   rating_bonus: {"3": 1.0, "4": 2.0, "5": 3.0}
-  excluded_ratings: [1, 2]
+  excluded_ratings: [1, 2]  
 
 models:
   popularity:

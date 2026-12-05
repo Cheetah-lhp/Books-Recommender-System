@@ -105,6 +105,9 @@ BACKEND_PORT="$(read_env_var BACKEND_PORT 8000)"
 FRONTEND_PORT="$(read_env_var FRONTEND_PORT 3000)"
 DOCKER_FRONTEND_PORT="$(read_env_var DOCKER_FRONTEND_PORT 3001)"
 NGINX_PORT="$(read_env_var NGINX_PORT 8090)"
+PREWARM_ENABLED="$(read_env_var PREWARM_ENABLED 1)"
+PREWARM_LIMIT="$(read_env_var PREWARM_LIMIT 300)"
+PREWARM_CONCURRENCY="$(read_env_var PREWARM_CONCURRENCY 1)"
 
 # Tim Windows node.exe
 WIN_NODE=""
@@ -256,6 +259,13 @@ echo "- Nginx (direct):       http://127.0.0.1:${NGINX_PORT}"
 echo "- Frontend (direct):    http://127.0.0.1:${DOCKER_FRONTEND_PORT} (container)"
 echo "- Backend:              http://127.0.0.1:${BACKEND_PORT}"
 echo "- API Docs:             http://127.0.0.1:${BACKEND_PORT}/docs"
+if command -v curl >/dev/null 2>&1; then
+    if curl --connect-timeout 2 -m 5 -fsS "http://127.0.0.1:${RECOMMENDER_PORT:-8001}/health" 2>/dev/null | grep -q '"session_ready": *true'; then
+        echo "- Session hybrid:       READY (Co-visitation + SASRec)"
+    else
+        echo "- Session hybrid:       chua co model/session_assets (hang 'Next in your session' se an)"
+    fi
+fi
 echo ""
 
 # Mo trinh duyet (uu tien 127.0.0.1 de tranh delay IPv6 ::1 tren mot so may Windows/WSL2)
@@ -267,6 +277,22 @@ elif command -v xdg-open >/dev/null 2>&1; then
 elif command -v open >/dev/null 2>&1; then
     open "$FRONTEND_URL" >/dev/null 2>&1 &
 fi
+
+# Lam am Redis cache o nen (khong block mo browser, khong lam hong startup neu prewarm fail).
+# PREWARM_ENABLED=0 trong .env de tat. CONCURRENCY mac dinh 1 de tranh qua tai MySQL cloud.
+case "$PREWARM_ENABLED" in
+    1|true|TRUE|yes|YES)
+        if ! printf '%s' "$PREWARM_LIMIT" | grep -qE '^[0-9]+$' || [ "$PREWARM_LIMIT" -le 0 ]; then
+            PREWARM_LIMIT=300
+        fi
+        if ! printf '%s' "$PREWARM_CONCURRENCY" | grep -qE '^[0-9]+$' || [ "$PREWARM_CONCURRENCY" -lt 1 ]; then
+            PREWARM_CONCURRENCY=1
+        fi
+        echo "[prewarm] Dang lam am Redis cache o nen (limit=$PREWARM_LIMIT concurrency=$PREWARM_CONCURRENCY)..."
+        "${COMPOSE_CMD[@]}" exec -d backend python scripts/prewarm_cache.py --limit "$PREWARM_LIMIT" --concurrency "$PREWARM_CONCURRENCY" < /dev/null > /dev/null 2>&1 \
+            || echo "[prewarm] Canh bao: khong khoi dong duoc tien trinh pre-warm (web van chay binh thuong)."
+        ;;
+esac
 
 echo "Cac container dang chay ngam trong Docker."
 echo "- Xem log:       ${COMPOSE_CMD[*]} logs -f backend frontend (hoac ./start.sh logs)"
