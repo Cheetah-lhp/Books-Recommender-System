@@ -89,11 +89,15 @@ trọng số vào web.
 ## Kiểm tra Hybrid đã chọn trên test
 
 Mở [notebook Kaggle đánh giá test](notebooks/kaggle_hybrid_test.ipynb), gắn
-**Output đã lưu của notebook tuning** làm Input rồi chọn **Save & Run All**.
-Input cần chứa cả `artifacts/<run_id>/` và
-`tuning/<run_id>/validation-*/selected_hybrid.json`. Nếu Output chỉ còn ở một
-version cũ, tạo Dataset riêng tư từ Output của đúng version đó như hướng dẫn
-phía trên. Notebook mặc định dùng 200 người dùng test của run
+**Dataset artifacts** và **Dataset chứa `selected_hybrid.json`** làm hai Input
+riêng, rồi chọn **Save & Run All**. Notebook tự tìm thư mục run theo
+`manifest.json`, kể cả khi Dataset chỉ chứa `artifacts/<run_id>/` hoặc trực
+tiếp `<run_id>/`; nó cũng tìm `selected_hybrid.json` ở bất kỳ cấp thư mục nào
+trong Input. Có thể dùng một Notebook Output nếu chứa đủ cả hai. Nếu Output chỉ
+còn ở một version cũ, tạo Dataset riêng tư từ Output của đúng version đó như
+hướng dẫn phía trên. Khi có nhiều bản khác nhau của cùng run, đặt
+`ARTIFACTS_INPUT` hoặc `SELECTED_FILE` tường minh trong cell đầu. Notebook mặc
+định dùng 200 người dùng test của run
 `kaggle-full-20261204T002229Z`; đổi `TEST_USERS` nếu muốn đánh giá quy mô khác.
 
 Notebook chạy lại `prepare` từ dữ liệu nguồn, khôi phục model artifacts, cache

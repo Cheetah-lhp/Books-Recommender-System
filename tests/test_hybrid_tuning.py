@@ -136,6 +136,45 @@ class HybridTuningTests(unittest.TestCase):
         )
         self.assertEqual(parsed.selected_file, "selected_hybrid.json")
 
+    def test_test_notebook_finds_separate_artifact_and_selected_datasets(self):
+        notebook = json.loads(
+            (
+                Path(__file__).resolve().parents[1] / "notebooks/kaggle_hybrid_test.ipynb"
+            ).read_text(encoding="utf-8")
+        )
+        params = next(cell for cell in notebook["cells"] if cell["id"] == "test-params")
+        code = "".join(params["source"]).split("cache_matches =", 1)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run_id = "kaggle-full-20261204T002229Z"
+            artifact = root / "artifacts_hybrid_4_12" / run_id
+            for part in ("models/als/model", "models/content/features", "models/popularity/global"):
+                (artifact / part).mkdir(parents=True)
+            (artifact / "manifest.json").write_text(
+                json.dumps({"run_id": run_id}), encoding="utf-8"
+            )
+            (artifact / "config.yaml").write_text("seed: 42\n", encoding="utf-8")
+            duplicate = root / "notebook3996781a3e" / "artifacts" / run_id
+            for part in ("models/als/model", "models/content/features", "models/popularity/global"):
+                (duplicate / part).mkdir(parents=True)
+            (duplicate / "manifest.json").write_text(
+                json.dumps({"run_id": run_id}), encoding="utf-8"
+            )
+            (duplicate / "config.yaml").write_text("seed: 42\n", encoding="utf-8")
+            selected = root / "selected_hybrid" / "selected_hybrid.json"
+            selected.parent.mkdir()
+            selected.write_text(
+                json.dumps({"run_id": run_id, "selected_on": "validation", "weights": {
+                    "als_weight": 0.35, "content_weight": 0.25, "popularity_weight": 0.4,
+                }}),
+                encoding="utf-8",
+            )
+            code = code.replace('Path("/kaggle/input")', f"Path({str(root)!r})")
+            namespace = {}
+            exec(compile(code, "test-params", "exec"), namespace)
+            self.assertEqual(namespace["RESUME_ARTIFACTS_FROM"], str(artifact.resolve()))
+            self.assertEqual(namespace["SELECTED_FILE"], str(selected.resolve()))
+
     def test_kaggle_tuning_notebook_never_calls_train_or_test_evaluation(self):
         notebook = json.loads(
             (
