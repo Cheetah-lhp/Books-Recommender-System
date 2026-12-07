@@ -83,9 +83,26 @@ Chỉ gắn một Output chứa run này để notebook tìm đúng thư mục a
 
 `validation_report.json` chứa candidate recall, baseline Popularity và chỉ số
 cho từng bộ trọng số. `selected_hybrid.json` chứa bộ được chọn theo NDCG@10,
-sau đó Recall@10/20. Đây là kết quả thử nghiệm; notebook không sửa config của
-run đã train hoặc tự áp dụng trọng số vào web. Bước tiếp theo là kiểm tra trên
-test và cập nhật cấu hình inference sau khi chọn bộ trọng số.
+sau đó Recall@10/20. Notebook không sửa config của run đã train hoặc tự áp dụng
+trọng số vào web.
+
+## Kiểm tra Hybrid đã chọn trên test
+
+Mở [notebook Kaggle đánh giá test](notebooks/kaggle_hybrid_test.ipynb), gắn
+**Output đã lưu của notebook tuning** làm Input rồi chọn **Save & Run All**.
+Input cần chứa cả `artifacts/<run_id>/` và
+`tuning/<run_id>/validation-*/selected_hybrid.json`. Nếu Output chỉ còn ở một
+version cũ, tạo Dataset riêng tư từ Output của đúng version đó như hướng dẫn
+phía trên. Notebook mặc định dùng 200 người dùng test của run
+`kaggle-full-20261204T002229Z`; đổi `TEST_USERS` nếu muốn đánh giá quy mô khác.
+
+Notebook chạy lại `prepare` từ dữ liệu nguồn, khôi phục model artifacts, cache
+ứng viên test theo từng nguồn và đánh giá **trọng số cố định từ validation**.
+Nó không train hay chọn lại trọng số trên test. Kết quả nằm trong
+`/kaggle/working/books-results/test_evaluation/<run_id>/test-200/test_report.json`:
+Popularity, Hybrid mặc định và Hybrid đã chọn được so sánh trên cùng tập test.
+Các cache có thể khôi phục từ một Output đã lưu nếu phiên Kaggle bị ngắt.
+Không cần tải toàn bộ model về máy; chỉ cần gửi `test_report.json` để phân tích.
 
 ## Đánh giá offline
 

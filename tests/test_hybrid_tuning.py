@@ -11,8 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model"))
 from books_recommender.cli import build_parser  # noqa: E402
 from books_recommender.evaluation.hybrid_tuning import (  # noqa: E402
     WEIGHT_GRID,
+    _selected_weights,
     _selection_key,
     _spec,
+    evaluate_selected_hybrid,
     tune_hybrid,
 )
 
@@ -74,6 +76,65 @@ class HybridTuningTests(unittest.TestCase):
         tune = parser.parse_args(["tune-hybrid", "--run-id", "run-1", "--cache-dir", "cache"])
         self.assertEqual((cache.split, cache.max_users, cache.source), ("validation", 500, "als"))
         self.assertEqual(tune.command, "tune-hybrid")
+
+    def test_selected_weights_must_come_from_validation_of_same_run(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "selected_hybrid.json"
+            payload = {
+                "run_id": "run-1",
+                "selected_on": "validation",
+                "weights": {
+                    "als_weight": 0.35,
+                    "content_weight": 0.25,
+                    "popularity_weight": 0.40,
+                },
+            }
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(_selected_weights(path, "run-1")[0], payload["weights"])
+            with self.assertRaisesRegex(ValueError, "same run"):
+                _selected_weights(path, "another-run")
+            payload["selected_on"] = "test"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "validation"):
+                _selected_weights(path, "run-1")
+            payload["selected_on"] = "validation"
+            payload["weights"]["popularity_weight"] = 0.5
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "sum to 1"):
+                _selected_weights(path, "run-1")
+
+    def test_selected_evaluation_rejects_validation_cache_before_spark(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp)
+            (cache / "spec.json").write_text(
+                json.dumps({"run_id": "run-1", "split": "validation"}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "requires a test cache"):
+                evaluate_selected_hybrid(
+                    None, {}, cache.parent / "run-1", cache, cache / "selected_hybrid.json"
+                )
+
+    def test_test_notebook_uses_frozen_weights_without_training(self):
+        notebook = json.loads(
+            (
+                Path(__file__).resolve().parents[1] / "notebooks/kaggle_hybrid_test.ipynb"
+            ).read_text(encoding="utf-8")
+        )
+        code = "\n".join(
+            "".join(cell["source"]) for cell in notebook["cells"] if cell["cell_type"] == "code"
+        )
+        for cell in notebook["cells"]:
+            if cell["cell_type"] == "code":
+                compile("".join(cell["source"]), cell["id"], "exec")
+        self.assertNotIn('run_cli("train"', code)
+        self.assertNotIn('"tune-hybrid"', code)
+        self.assertEqual(code.count('"cache-candidates"'), 3)
+        self.assertEqual(code.count('"evaluate-selected", "--run-id"'), 1)
+        parsed = build_parser().parse_args(
+            ["evaluate-selected", "--run-id", "run-1", "--cache-dir", "cache",
+             "--selected-file", "selected_hybrid.json"]
+        )
+        self.assertEqual(parsed.selected_file, "selected_hybrid.json")
 
     def test_kaggle_tuning_notebook_never_calls_train_or_test_evaluation(self):
         notebook = json.loads(

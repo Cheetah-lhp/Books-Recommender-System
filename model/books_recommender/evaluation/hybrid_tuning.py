@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -257,6 +258,125 @@ def tune_hybrid(spark, config: dict[str, Any], run_dir: Path, cache_dir: Path) -
                 "validation_metrics": selected["metrics"],
             },
         )
+        return report
+    finally:
+        truth.unpersist()
+        for frame in candidates.values():
+            frame.unpersist()
+
+
+def _selected_weights(path: Path, run_id: str) -> tuple[dict[str, float], dict[str, Any]]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Selected validation weights missing: {path}")
+    selected = json.loads(path.read_text(encoding="utf-8"))
+    if selected.get("run_id") != run_id or selected.get("selected_on") != "validation":
+        raise ValueError("Selected weights must come from validation of the same run")
+    names = ("als_weight", "content_weight", "popularity_weight")
+    raw = selected.get("weights")
+    if not isinstance(raw, dict) or set(raw) != set(names):
+        raise ValueError("Selected weights must contain ALS, content, and popularity")
+    try:
+        weights = {name: float(raw[name]) for name in names}
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Selected weights must be numeric") from exc
+    if any(not math.isfinite(value) or value < 0 for value in weights.values()):
+        raise ValueError("Selected weights must be finite and nonnegative")
+    if not math.isclose(sum(weights.values()), 1.0, rel_tol=0, abs_tol=1e-6):
+        raise ValueError("Selected weights must sum to 1")
+    return weights, selected
+
+
+def evaluate_selected_hybrid(
+    spark,
+    config: dict[str, Any],
+    run_dir: Path,
+    cache_dir: Path,
+    selected_path: Path,
+) -> dict[str, Any]:
+    """Score one frozen validation choice on cached test candidates, without tuning."""
+    cache_dir = cache_dir.resolve()
+    spec_path = cache_dir / "spec.json"
+    if not spec_path.is_file():
+        raise FileNotFoundError(f"Test candidate cache metadata missing: {spec_path}")
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    if spec.get("split") != "test":
+        raise ValueError("Selected hybrid evaluation requires a test cache")
+    expected = _spec(config, run_dir, int(spec["max_users"]), "test")
+    if spec != expected:
+        raise ValueError("Test candidate cache does not match this run and prepared data")
+    for name in ("truth", *SOURCES):
+        if not _ready(cache_dir / name):
+            raise FileNotFoundError(f"Cached {name} is incomplete: {cache_dir / name}")
+    selected_path = selected_path.resolve()
+    weights, selected = _selected_weights(selected_path, run_dir.name)
+
+    truth = spark.read.parquet(str(cache_dir / "truth")).select("user_id", "item_idx").cache()
+    candidates = {name: spark.read.parquet(str(cache_dir / name)).cache() for name in SOURCES}
+    ks = (5, 10, 20)
+    try:
+        truth_count = truth.count()
+        users = truth.select("user_id").distinct().count()
+        if truth_count == 0:
+            raise ValueError("Test cache contains no positive items")
+        keys = ["user_id", "item_idx"]
+        union = (
+            candidates["als"].select(*keys)
+            .unionByName(candidates["content"].select(*keys))
+            .unionByName(candidates["popularity"].select(*keys))
+            .dropDuplicates()
+        )
+        candidate_hits = {
+            name: truth.join(frame.select(*keys).dropDuplicates(), keys).count()
+            for name, frame in (*candidates.items(), ("union", union))
+        }
+        baseline = spark_ranking_metrics(candidates["popularity"], truth, list(ks))
+        baseline["catalog_coverage@10"] = _coverage_at_k(
+            candidates["popularity"], spec["catalog_size"], 10
+        )
+        variants = {}
+        default_weights = {
+            name: float(config["models"]["hybrid"][name]) for name in weights
+        }
+        for label, variant_weights in (
+            ("default_hybrid", default_weights),
+            ("selected_hybrid", weights),
+        ):
+            trial_config = deepcopy(config)
+            trial_config["models"]["hybrid"].update(variant_weights)
+            ranked = hybrid_candidates(
+                candidates["als"],
+                candidates["content"],
+                candidates["popularity"],
+                trial_config,
+                max(ks),
+            ).cache()
+            try:
+                metrics = spark_ranking_metrics(ranked, truth, list(ks))
+                metrics["catalog_coverage@10"] = _coverage_at_k(
+                    ranked, spec["catalog_size"], 10
+                )
+            finally:
+                ranked.unpersist()
+            variants[label] = {"weights": variant_weights, "metrics": metrics}
+            print(
+                f"Test {label}: ndcg@10={metrics['ndcg@10']:.4f}, "
+                f"recall@10={metrics['recall@10']:.4f}",
+                flush=True,
+            )
+        report = {
+            "run_id": run_dir.name,
+            "split": "test",
+            "scope": f"sample_{spec['max_users']}",
+            "users": users,
+            "truth_items": truth_count,
+            "candidate_hits": candidate_hits,
+            "selected_on": selected["selected_on"],
+            "validation_users": selected.get("max_users"),
+            "selected_file_sha256": hashlib.sha256(selected_path.read_bytes()).hexdigest(),
+            "popularity_baseline": baseline,
+            **variants,
+        }
+        write_json(cache_dir / "test_report.json", report)
         return report
     finally:
         truth.unpersist()
