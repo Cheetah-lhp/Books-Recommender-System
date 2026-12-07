@@ -14,6 +14,7 @@ from books_recommender.evaluation.hybrid_tuning import (
     evaluate_selected_hybrid,
     tune_hybrid,
 )
+from books_recommender.evaluation.rank_fusion import evaluate_rrf, tune_rrf
 from books_recommender.recommend import recommend
 from books_recommender.spark import create_spark
 from books_recommender.training import train_models
@@ -53,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     cache.add_argument("--cache-dir", required=True)
     cache.add_argument("--split", choices=("validation", "test"), default="validation")
     cache.add_argument("--max-users", type=int, default=500)
+    cache.add_argument("--user-offset", type=int, default=0)
     cache.add_argument("--source", choices=("popularity", "als", "content"), required=True)
 
     tune = subparsers.add_parser("tune-hybrid", help="Compare hybrid weights on cached validation")
@@ -67,6 +69,18 @@ def build_parser() -> argparse.ArgumentParser:
     selected_test.add_argument("--artifacts", default="artifacts")
     selected_test.add_argument("--cache-dir", required=True)
     selected_test.add_argument("--selected-file", required=True)
+
+    rrf_tune = subparsers.add_parser("tune-rrf", help="Select rank fusion on validation cache")
+    rrf_tune.add_argument("--run-id", required=True)
+    rrf_tune.add_argument("--artifacts", default="artifacts")
+    rrf_tune.add_argument("--cache-dir", required=True)
+
+    rrf_test = subparsers.add_parser("evaluate-rrf", help="Evaluate frozen RRF on fresh test users")
+    rrf_test.add_argument("--run-id", required=True)
+    rrf_test.add_argument("--artifacts", default="artifacts")
+    rrf_test.add_argument("--cache-dir", required=True)
+    rrf_test.add_argument("--selected-file", required=True)
+    rrf_test.add_argument("--reference-hybrid-file", required=True)
 
     recommend_parser = subparsers.add_parser("recommend", help="Generate top-N recommendations")
     recommend_parser.add_argument("--run-id", required=True)
@@ -144,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
                         split=args.split,
                         max_users=args.max_users,
                         source=args.source,
+                        user_offset=args.user_offset,
                     ),
                     indent=2,
                     ensure_ascii=False,
@@ -162,6 +177,19 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(
                     evaluate_selected_hybrid(
                         spark, config, run_dir, Path(args.cache_dir), Path(args.selected_file)
+                    ),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        elif args.command == "tune-rrf":
+            print(json.dumps(tune_rrf(spark, config, run_dir, Path(args.cache_dir)), indent=2))
+        elif args.command == "evaluate-rrf":
+            print(
+                json.dumps(
+                    evaluate_rrf(
+                        spark, config, run_dir, Path(args.cache_dir),
+                        Path(args.selected_file), Path(args.reference_hybrid_file),
                     ),
                     indent=2,
                     ensure_ascii=False,

@@ -108,6 +108,24 @@ Popularity, Hybrid mặc định và Hybrid đã chọn được so sánh trên 
 Các cache có thể khôi phục từ một Output đã lưu nếu phiên Kaggle bị ngắt.
 Không cần tải toàn bộ model về máy; chỉ cần gửi `test_report.json` để phân tích.
 
+## Thử nghiệm RRF trên validation và test mới
+
+Mở [notebook Kaggle RRF](notebooks/kaggle_rrf_experiment.ipynb), gắn Dataset
+model artifacts và Dataset `selected_hybrid.json` như lượt test trước. Có thể
+gắn thêm Output tuning nếu còn cache ứng viên validation; notebook tự dùng lại
+cache hợp lệ hoặc tạo lại các nguồn còn thiếu. Giữ `FETCH_FULL_LFS = True` nếu
+muốn tải Parquet trong Kaggle, rồi chọn **Save & Run All**. Notebook không train
+lại mô hình ALS/Content.
+
+RRF cộng thứ hạng ALS, Content và Popularity thay vì chuẩn hóa rồi cộng điểm.
+Notebook thử bảy cấu hình trên 500 user validation và cố định cấu hình tốt nhất
+theo NDCG@10. Sau đó, nó bỏ qua 200 user test đã xem, cache 200 user test tiếp
+theo và so sánh Popularity, Hybrid min-max cũ, RRF trên cùng nhóm mới. Hai file
+cần gửi là `validation-500/rrf_validation_report.json` và
+`fresh-test-200-after-200/rrf_fresh_test_report.json` trong
+`/kaggle/working/books-results/rrf_experiment/<run_id>/`. Cache từng nguồn có
+thể khôi phục từ Output đã lưu sau khi phiên Kaggle ngắt.
+
 ## Đánh giá offline
 
 Bộ đánh giá xuất `recall@K`, `ndcg@K` và `catalog_coverage@K` cho các giá trị K
