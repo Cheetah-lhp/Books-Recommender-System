@@ -29,9 +29,7 @@ class SessionData:
         self.max_len = int(self.meta["max_len"])
         support_path = self.root / "item_support.npy"
         self.item_support = (
-            np.load(support_path)
-            if support_path.exists()
-            else np.zeros(self.num_items + 1, np.float32)
+            np.load(support_path) if support_path.exists() else np.zeros(self.num_items + 1, np.float32)
         )
 
     def windows(self, idx: np.ndarray, max_len: int | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -53,7 +51,5 @@ class SessionData:
         """Popularity scores per item idx (from interactions; falls back to train frequency)."""
         if float(self.item_support.sum()) > 0:
             return self.item_support
-        counts = np.bincount(
-            np.asarray(self.item)[np.asarray(self.region) == 0], minlength=self.num_items + 1
-        )
+        counts = np.bincount(np.asarray(self.item)[np.asarray(self.region) == 0], minlength=self.num_items + 1)
         return counts.astype(np.float32)

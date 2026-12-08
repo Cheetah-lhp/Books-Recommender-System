@@ -65,6 +65,12 @@ export type Category = {
   sort_order: number;
 };
 
+export type LanguageOption = {
+  code: string;
+  label: string;
+  count: number;
+};
+
 export type PopularAuthor = {
   author_name: string;
   book_count: number;

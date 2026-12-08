@@ -40,6 +40,10 @@ models:
     cold_popularity_weight: 0.10
     popularity_candidates: 100
 evaluation: {ks: [5, 10, 20], split: test}
+language:
+  history_boost: 0.20
+  browser_boost: 0.10
+  min_books: 20
 serving:
   enabled: true
   max_items: 50000

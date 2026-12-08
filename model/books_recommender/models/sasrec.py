@@ -38,13 +38,8 @@ class SASRec(nn.Module):
         self.pos_emb = nn.Embedding(cfg.max_len, d)
         self.type_emb = nn.Embedding(3, d, padding_idx=0) if cfg.use_type_embedding else None
         layer = nn.TransformerEncoderLayer(
-            d_model=d,
-            nhead=cfg.n_heads,
-            dim_feedforward=d * 4,
-            dropout=cfg.dropout,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
+            d_model=d, nhead=cfg.n_heads, dim_feedforward=d * 4, dropout=cfg.dropout,
+            activation="gelu", batch_first=True, norm_first=True,
         )
         self.encoder = nn.TransformerEncoder(layer, cfg.n_layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(d)
@@ -108,9 +103,7 @@ class SASRec(nn.Module):
         accidental = pos.unsqueeze(-1) == neg_ids.unsqueeze(0)
         neg_logit = neg_logit.masked_fill(accidental, float("-inf"))
         logits = torch.cat([pos_logit, neg_logit], dim=1).float()
-        return F.cross_entropy(
-            logits, torch.zeros(len(pos), dtype=torch.long, device=logits.device)
-        )
+        return F.cross_entropy(logits, torch.zeros(len(pos), dtype=torch.long, device=logits.device))
 
 
 def negative_sampler(popularity: np.ndarray, power: float = 0.75) -> tuple[np.ndarray, np.ndarray]:

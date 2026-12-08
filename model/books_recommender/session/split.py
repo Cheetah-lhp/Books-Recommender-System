@@ -131,7 +131,9 @@ def apply_vocab(
     return out, stats
 
 
-def target_indices(sess_start: np.ndarray, region: np.ndarray) -> dict[str, np.ndarray]:
+def target_indices(
+    sess_start: np.ndarray, region: np.ndarray
+) -> dict[str, np.ndarray]:
     """Event indices usable as targets (non-empty in-session context)."""
     position = np.arange(len(sess_start))
     has_context = position > sess_start

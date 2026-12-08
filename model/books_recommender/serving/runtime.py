@@ -9,6 +9,12 @@ import numpy as np
 import pyarrow.dataset as ds
 from scipy import sparse
 
+from books_recommender.data.languages import (
+    normalize_language_code,
+    normalize_language_list,
+)
+from books_recommender.serving.rrf import RANK_CONSTANT, reciprocal_rank_scores
+
 
 def _normalize(values: np.ndarray, available: np.ndarray) -> np.ndarray:
     result = np.zeros(len(values), dtype=float)
@@ -19,8 +25,27 @@ def _normalize(values: np.ndarray, available: np.ndarray) -> np.ndarray:
     return result
 
 
+def _topk_indices(values: np.ndarray, k: int) -> np.ndarray:
+    """Indices of the k largest values (unsorted pool use only)."""
+    if k <= 0:
+        return np.empty(0, dtype=int)
+    if k >= len(values):
+        return np.argsort(-values)
+    idx = np.argpartition(-values, k - 1)[:k]
+    return idx[np.argsort(-values[idx])]
+
+
+_TERMS_CACHE: dict[str, set[str]] = {}
+
+
 def _terms(value: str) -> set[str]:
-    return set(re.findall(r"\w+", value.lower().replace("non-fiction", "nonfiction"))) - {"and"}
+    cached = _TERMS_CACHE.get(value)
+    if cached is not None:
+        return cached
+    result = set(re.findall(r"\w+", value.lower().replace("non-fiction", "nonfiction"))) - {"and"}
+    if len(_TERMS_CACHE) < 5000:
+        _TERMS_CACHE[value] = result
+    return result
 
 
 class DemoRecommender:
@@ -31,7 +56,10 @@ class DemoRecommender:
     When ``candidates`` is empty, the model retrieves from its own item universe.
     """
 
-    def __init__(self, bundle: Path):
+    def __init__(self, bundle: Path, ranker: str = "weighted"):
+        if ranker not in {"weighted", "rrf"}:
+            raise ValueError("ranker must be weighted or rrf")
+        self.ranker = ranker
         self.manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
         if self.manifest.get("book_id_namespace") != "book_id_csv":
             raise ValueError("Unsupported serving ID namespace; re-export the model.")
@@ -50,6 +78,59 @@ class DemoRecommender:
             canonical = item.get("canonical_book_id")
             if canonical is not None:
                 self.position_to_source[position] = str(canonical)
+
+        self.item_languages: list[set[str]] = [set() for _ in self.items]
+        self.work_lang_to_edition: dict[tuple[int, str], str] = {}
+        self.primary_language: list[str | None] = [None for _ in self.items]
+        for position, item in enumerate(self.items):
+            norm = normalize_language_code(item.get("language_code"))
+            if norm:
+                self.item_languages[position].add(norm)
+                self.primary_language[position] = norm
+                source_id = self.position_to_source.get(position)
+                if source_id is not None:
+                    self.work_lang_to_edition[(position, norm)] = source_id
+
+        work_languages_dir = bundle / "work_languages"
+        if work_languages_dir.exists():
+            for row in ds.dataset(work_languages_dir, format="parquet").to_table().to_pylist():
+                position = self.positions.get(row["item_idx"])
+                norm = normalize_language_code(row.get("language_code"))
+                source_book_id = row.get("source_book_id")
+                if position is not None and norm and source_book_id is not None:
+                    self.item_languages[position].add(norm)
+                    self.work_lang_to_edition[(position, norm)] = str(source_book_id)
+                    if self.primary_language[position] is None:
+                        self.primary_language[position] = norm
+
+        self.has_language_metadata = any(self.item_languages)
+        lang_cfg = self.manifest.get("language") or {}
+        self.history_boost = float(lang_cfg.get("history_boost", 0.20))
+        self.browser_boost = float(lang_cfg.get("browser_boost", 0.10))
+        self.min_language_books = int(lang_cfg.get("min_books", 20))
+
+        self.language_counts: dict[str, int] = {}
+        for langs in self.item_languages:
+            for code in langs:
+                self.language_counts[code] = self.language_counts.get(code, 0) + 1
+
+        manifest_langs = self.manifest.get("available_languages")
+        if isinstance(manifest_langs, list) and manifest_langs:
+            self.available_languages = [
+                code
+                for entry in manifest_langs
+                if isinstance(entry, dict) and (code := normalize_language_code(entry.get("code")))
+            ]
+        else:
+            sorted_langs = sorted(
+                self.language_counts.items(), key=lambda pair: (-pair[1], pair[0])
+            )
+            self.available_languages = [
+                code for code, count in sorted_langs if count >= self.min_language_books
+            ]
+            if not self.available_languages and sorted_langs:
+                self.available_languages = [sorted_langs[0][0]]
+
         indices, values, offsets = [], [], [0]
         for item in self.items:
             vector = item.pop("features")
@@ -59,12 +140,14 @@ class DemoRecommender:
             indices.extend(vector_indices)
             values.extend(vector["values"])
             offsets.append(len(indices))
+        # float32 halves the memory bandwidth of every per-request
+        # ``features @ profile`` / ``factors @ user`` matvec.
         self.features = sparse.csr_matrix(
             (values, indices, offsets),
             shape=(len(self.items), int(self.manifest["num_features"])),
-        )
+        ).astype(np.float32, copy=False)
         rank = int(self.manifest["als"]["rank"])
-        self.factors = np.zeros((len(self.items), rank), dtype=float)
+        self.factors = np.zeros((len(self.items), rank), dtype=np.float32)
         self.has_factor = np.zeros(len(self.items), dtype=bool)
         for row in ds.dataset(bundle / "als_items", format="parquet").to_table().to_pylist():
             position = self.positions.get(row["id"])
@@ -77,12 +160,45 @@ class DemoRecommender:
         self.pop_candidate_count = int(hybrid.get("popularity_candidates", 100))
         self.content_candidate_count = int(self.manifest.get("content_candidates", 300))
         self.als_candidate_count = int(self.manifest.get("als_candidates", 300))
+        self.pop_order = np.argsort(-self.popularity)  # precomputed, not per-request
+        self.item_genres: list[list[set[str]]] = [
+            [_terms(g) for g in row["genres"]] for row in self.items
+        ]
+        # Inverted index term -> item positions so the no-seed genre
+        # path only touches matching items instead of scanning all items.
+        self.genre_positions: dict[str, list[int]] = {}
+        for position, tag_sets in enumerate(self.item_genres):
+            for tag_set in tag_sets:
+                for term in tag_set:
+                    self.genre_positions.setdefault(term, []).append(position)
+
+    def _resolve_browser_languages(self, browser_langs: list[str]) -> list[str]:
+        if not self.available_languages:
+            return browser_langs
+        available_set = set(self.available_languages)
+        matched = [lang for lang in browser_langs if lang in available_set]
+        if matched:
+            return matched
+        if "en" in available_set:
+            return ["en"]
+        return self.available_languages[:1]
+
+    def _select_edition(
+        self, position: int, preferred_langs: list[str]
+    ) -> tuple[str | None, str | None]:
+        for lang in preferred_langs:
+            edition_id = self.work_lang_to_edition.get((position, lang))
+            if edition_id is not None:
+                return edition_id, lang
+        return self.position_to_source.get(position), self.primary_language[position]
 
     def rerank(self, payload: dict[str, Any], id_map: dict[str, str]) -> dict[str, Any]:
         """Backward-compatible entrypoint; retrieves when candidates are absent."""
         return self.recommend(payload, id_map)
 
-    def recommend(self, payload: dict[str, Any], id_map: dict[str, str], limit: int = 50) -> dict[str, Any]:
+    def recommend(
+        self, payload: dict[str, Any], id_map: dict[str, str], limit: int = 50
+    ) -> dict[str, Any]:
         def position(web_id: Any) -> int | None:
             return self.aliases.get(id_map.get(str(web_id), ""))
 
@@ -90,6 +206,13 @@ class DemoRecommender:
         preferences = payload.get("preferences") or {}
         ratings = payload.get("ratings") or []
         history = payload.get("history") or []
+
+        temporary_langs = normalize_language_list(payload.get("temporary_languages"))
+        saved_langs = normalize_language_list(preferences.get("languages"))
+        browser_langs = normalize_language_list(payload.get("browser_languages"))
+        hard_langs = temporary_langs if temporary_langs else saved_langs
+        hard_set = set(hard_langs)
+
         excluded_ids = [*feedback.get("disliked", []), *feedback.get("hidden", [])]
         excluded_ids += [r["book_id"] for r in ratings if 0 < r["rating"] <= 2]
         excluded_ids += [r["book_id"] for r in history if r.get("status") == "read"]
@@ -126,6 +249,31 @@ class DemoRecommender:
             ]
         )
 
+        # Compute empirical history language distribution for implicit preference.
+        history_lang_raw: dict[str, float] = {}
+        if self.has_language_metadata and seeds:
+            for p, w in seeds.items():
+                langs = self.item_languages[p]
+                if not langs:
+                    continue
+                share = w / len(langs)
+                for lang in langs:
+                    history_lang_raw[lang] = history_lang_raw.get(lang, 0.0) + share
+        total_lang_w = sum(history_lang_raw.values())
+        history_lang_dist = (
+            {lang: w / total_lang_w for lang, w in history_lang_raw.items()}
+            if total_lang_w > 0
+            else {}
+        )
+        effective_browser_langs = self._resolve_browser_languages(browser_langs)
+
+        if hard_set and self.has_language_metadata:
+            language_allowed = np.array(
+                [bool(langs & hard_set) for langs in self.item_languages], dtype=bool
+            )
+        else:
+            language_allowed = np.ones(len(self.items), dtype=bool)
+
         requested = payload.get("candidates") or []
         mapped_candidates = sum(position(value) is not None for value in requested)
         candidates: list[tuple[str, int, str]] = []
@@ -134,7 +282,12 @@ class DemoRecommender:
         for value in requested:
             web_id = str(value)
             p = position(web_id)
-            if p is not None and p not in excluded and p not in unique_works:
+            if (
+                p is not None
+                and p not in excluded
+                and p not in unique_works
+                and language_allowed[p]
+            ):
                 candidates.append((web_id, p, "web"))
                 unique_works.add(p)
 
@@ -142,62 +295,101 @@ class DemoRecommender:
         user_als: np.ndarray | None = None
         if seeds:
             seed_positions = np.array(list(seeds))
-            weights = np.array(list(seeds.values()))
-            profile = np.asarray(self.features[seed_positions].T @ weights).ravel()
+            weights = np.array(list(seeds.values()), dtype=np.float64)
+            profile = np.asarray(
+                self.features[seed_positions].T @ weights.astype(np.float32)
+            ).ravel()
             norm = np.linalg.norm(profile)
             if norm:
-                content_profile = profile / norm
+                content_profile = (profile / norm).astype(np.float32)
             factor_mask = self.has_factor[seed_positions]
             if factor_mask.any():
-                factors = self.factors[seed_positions[factor_mask]]
+                factors = self.factors[seed_positions[factor_mask]].astype(np.float64)
                 confidence_extra = float(self.manifest["als"]["alpha"]) * weights[factor_mask]
                 reg = float(self.manifest["als"]["reg_param"]) * len(factors)
-                matrix = self.gram + (factors.T * confidence_extra) @ factors
+                matrix = self.gram.astype(np.float64) + (factors.T * confidence_extra) @ factors
                 matrix += np.eye(matrix.shape[0]) * max(reg, 1e-6)
                 rhs = factors.T @ (1.0 + confidence_extra)
                 user_als = np.linalg.solve(matrix, rhs)
 
+        if hard_langs:
+            display_langs = hard_langs
+        elif history_lang_dist:
+            ordered_hist = [
+                lang
+                for lang, _ in sorted(
+                    history_lang_dist.items(), key=lambda pair: (-pair[1], pair[0])
+                )
+            ]
+            display_langs = ordered_hist + [
+                lang for lang in effective_browser_langs if lang not in history_lang_dist
+            ]
+        else:
+            display_langs = effective_browser_langs
+
         if not candidates:
             pool: set[int] = set()
-            pop_order = np.argsort(-self.popularity)
-            for p in pop_order:
-                if int(p) in excluded:
+            source_rankings: dict[str, list[int]] = {}
+            popularity_ranked: list[int] = []
+            for p in self.pop_order:
+                pos = int(p)
+                if pos in excluded or not language_allowed[pos]:
                     continue
-                pool.add(int(p))
+                pool.add(pos)
+                popularity_ranked.append(pos)
                 if len(pool) >= self.pop_candidate_count:
                     break
+            source_rankings["popularity"] = popularity_ranked
 
             if content_profile is not None:
                 content_all = np.asarray(self.features @ content_profile).ravel()
-                content_all[list(excluded)] = -np.inf
-                for p in np.argsort(-content_all)[: self.content_candidate_count]:
-                    if np.isfinite(content_all[p]):
-                        pool.add(int(p))
+                if excluded:
+                    content_all[list(excluded)] = -np.inf
+                content_all[~language_allowed] = -np.inf
+                content_ranked = [
+                    int(p) for p in _topk_indices(content_all, self.content_candidate_count)
+                    if np.isfinite(content_all[p]) and content_all[p] > 0
+                ]
+                source_rankings["content"] = content_ranked
+                pool.update(content_ranked)
 
             if user_als is not None:
                 als_all = self.factors @ user_als
-                als_all = als_all.copy()
                 als_all[~self.has_factor] = -np.inf
-                als_all[list(excluded)] = -np.inf
-                for p in np.argsort(-als_all)[: self.als_candidate_count]:
-                    if np.isfinite(als_all[p]):
-                        pool.add(int(p))
+                if excluded:
+                    als_all[list(excluded)] = -np.inf
+                als_all[~language_allowed] = -np.inf
+                als_ranked = [
+                    int(p) for p in _topk_indices(als_all, self.als_candidate_count)
+                    if np.isfinite(als_all[p])
+                ]
+                source_rankings["als"] = als_ranked
+                pool.update(als_ranked)
 
             if not seeds:
                 desired = [_terms(g) for g in preferences.get("genres", [])]
                 if desired:
+                    # Same scoring as the old full scan (one point per
+                    # desired-genre/tag-set pair sharing a term), but only
+                    # items reachable through the inverted index can score
+                    # above zero, so the rest are never touched.
                     genre_scores = np.zeros(len(self.items))
-                    for i, item in enumerate(self.items):
-                        if i in excluded:
+                    candidate_positions: set[int] = set()
+                    for wanted in desired:
+                        for term in wanted:
+                            candidate_positions.update(self.genre_positions.get(term, ()))
+                    for i in candidate_positions:
+                        if i in excluded or not language_allowed[i]:
                             continue
-                        tags = [_terms(g) for g in item["genres"]]
-                        genre_scores[i] = sum(bool(wanted & tag) for wanted in desired for tag in tags)
-                    for p in np.argsort(-genre_scores)[: self.content_candidate_count]:
+                        genre_scores[i] = sum(
+                            bool(wanted & tag) for wanted in desired for tag in self.item_genres[i]
+                        )
+                    for p in _topk_indices(genre_scores, self.content_candidate_count):
                         if genre_scores[p] > 0:
                             pool.add(int(p))
 
             for p in sorted(pool):
-                source_id = self.position_to_source.get(p)
+                source_id, _ = self._select_edition(p, display_langs)
                 if source_id is None:
                     continue
                 candidates.append((source_id, p, "book_id_csv"))
@@ -209,6 +401,8 @@ class DemoRecommender:
                 "mapped_candidates": mapped_candidates,
                 "id_namespace": "book_id_csv",
                 "mode": "retrieve",
+                "ranking": "weighted",
+                "language_filter": hard_langs,
             }
 
         candidate_positions = np.array([p for _, p, _ in candidates])
@@ -223,13 +417,22 @@ class DemoRecommender:
         elif not seeds:
             desired = [_terms(g) for g in preferences.get("genres", [])]
             for i, p in enumerate(candidate_positions):
-                tags = [_terms(g) for g in self.items[p]["genres"]]
+                tags = self.item_genres[p]
                 content[i] = sum(bool(wanted & tag) for wanted in desired for tag in tags)
 
         options = self.manifest["hybrid"]
         content_norm = _normalize(content, content > 0)
         pop_norm = _normalize(self.popularity[candidate_positions], np.ones(len(candidates), bool))
-        if has_als:
+        use_rrf = (
+            self.ranker == "rrf"
+            and has_als
+            and content_profile is not None
+            and not requested
+        )
+        if use_rrf:
+            fused = reciprocal_rank_scores(source_rankings)
+            scores = np.array([fused.get(int(p), 0.0) for p in candidate_positions])
+        elif has_als:
             als_norm = _normalize(als, self.has_factor[candidate_positions])
             scores = (
                 float(options["als_weight"]) * als_norm
@@ -244,11 +447,29 @@ class DemoRecommender:
         else:
             scores = pop_norm
 
+        # Language boosts were calibrated for scores in [0, 1]. RRF scores are
+        # approximately 1/(k+rank), so keep the same relative boost strength.
+        language_boost_scale = 1.0 / (RANK_CONSTANT + 1) if use_rrf else 1.0
+        if not hard_langs and self.has_language_metadata:
+            if history_lang_dist:
+                for i, p in enumerate(candidate_positions):
+                    langs = self.item_languages[int(p)]
+                    match = max(
+                        (history_lang_dist.get(lang, 0.0) for lang in langs), default=0.0
+                    )
+                    scores[i] += self.history_boost * match * language_boost_scale
+            elif effective_browser_langs:
+                browser_set = set(effective_browser_langs)
+                for i, p in enumerate(candidate_positions):
+                    if self.item_languages[int(p)] & browser_set:
+                        scores[i] += self.browser_boost * language_boost_scale
+
         ranked = sorted(range(len(candidates)), key=lambda i: (-scores[i], candidates[i][0]))
         books = []
         namespaces = {ns for _, _, ns in candidates}
         id_namespace = "web" if namespaces == {"web"} else "book_id_csv"
         for i in ranked[: max(1, limit)]:
+            pos = candidates[i][1]
             reason = (
                 "Based on your reading history and trained collaborative/content models."
                 if has_als
@@ -256,18 +477,22 @@ class DemoRecommender:
                 if content[i] > 0
                 else "Popular with readers in the training sample."
             )
-            books.append(
-                {
-                    "id": candidates[i][0],
-                    "score": float(scores[i]),
-                    "reason": reason,
-                    "work_id": self.items[candidates[i][1]]["work_id"],
-                }
-            )
+            _, chosen_lang = self._select_edition(pos, display_langs)
+            entry = {
+                "id": candidates[i][0],
+                "score": float(scores[i]),
+                "reason": reason,
+                "work_id": self.items[pos]["work_id"],
+            }
+            if chosen_lang:
+                entry["language"] = chosen_lang
+            books.append(entry)
         return {
             "books": books,
             "run_id": self.manifest["run_id"],
             "mapped_candidates": mapped_candidates,
             "id_namespace": id_namespace,
             "mode": "rerank" if requested else "retrieve",
+            "ranking": "rrf" if use_rrf else "weighted",
+            "language_filter": hard_langs,
         }

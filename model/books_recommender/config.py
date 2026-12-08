@@ -38,6 +38,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "rating_bonus": {"3": 1.0, "4": 2.0, "5": 3.0},
         "excluded_ratings": [1, 2],
     },
+    "language": {
+        "history_boost": 0.20,
+        "browser_boost": 0.10,
+        "min_books": 20,
+    },
 }
 
 

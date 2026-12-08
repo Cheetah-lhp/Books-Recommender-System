@@ -8,6 +8,7 @@ import type {
   BookFormatFilter,
   BookPage,
   BookSortOption,
+  LanguageOption,
   PopularAuthor,
 } from "./types";
 import { normalizeBook } from "./api";
@@ -57,6 +58,8 @@ export const allBooksQuery = queryOptions({
 export function bookQuery(id: string) {
   return queryOptions({
     queryKey: ["book", id],
+    staleTime: 5 * 60 * 1000,
+    refetchOnWindowFocus: false,
     queryFn: async () => {
       const book = await apiFetch<Record<string, unknown>>(`/books/${encodeURIComponent(id)}`);
       const categories = ((book["tags"] as string[]) ?? []).map((tag) => ({
@@ -71,6 +74,8 @@ export function bookQuery(id: string) {
 export function similarBooksQuery(bookId: string, preferredTags: string[] = []) {
   return queryOptions({
     queryKey: ["books", "similar", bookId, preferredTags],
+    staleTime: 3 * 60 * 1000,
+    refetchOnWindowFocus: false,
     queryFn: async (): Promise<Book[]> => {
       try {
         const params = new URLSearchParams({ limit: "8" });
@@ -89,6 +94,20 @@ export function similarBooksQuery(bookId: string, preferredTags: string[] = []) 
   });
 }
 
+export function availableLanguagesQuery(minBooks = 20) {
+  return queryOptions({
+    queryKey: ["books", "languages", minBooks],
+    queryFn: async (): Promise<LanguageOption[]> => {
+      try {
+        return await apiFetch<LanguageOption[]>(`/books/languages?min_books=${minBooks}`);
+      } catch {
+        return [{ code: "en", label: "English", count: 0 }];
+      }
+    },
+    staleTime: 10 * 60 * 1000,
+  });
+}
+
 export function booksFilteredPageQuery(opts: {
   page?: number | undefined;
   limit?: number | undefined;
@@ -98,6 +117,7 @@ export function booksFilteredPageQuery(opts: {
   author?: string | undefined;
   q?: string | undefined;
   minRating?: number | undefined;
+  language?: string | undefined;
 } = {}) {
   const page = Math.max(1, opts.page ?? 1);
   const limit = Math.min(100, Math.max(1, opts.limit ?? 24));
@@ -105,7 +125,7 @@ export function booksFilteredPageQuery(opts: {
   const sort = opts.sort ?? "rating";
 
   return queryOptions({
-    queryKey: ["books", "filtered", page, limit, format, sort, opts.category, opts.author, opts.q, opts.minRating],
+    queryKey: ["books", "filtered", page, limit, format, sort, opts.category, opts.author, opts.q, opts.minRating, opts.language],
     queryFn: async (): Promise<BookPage> => {
       const params = new URLSearchParams({
         page: String(page),
@@ -117,6 +137,7 @@ export function booksFilteredPageQuery(opts: {
       if (opts.author) params.set("author", opts.author);
       if (opts.q) params.set("q", opts.q);
       if (opts.minRating != null) params.set("min_rating", String(opts.minRating));
+      if (opts.language) params.append("language", opts.language);
 
       const result = await apiFetch<{
         data?: Record<string, unknown>[];
@@ -262,6 +283,7 @@ export function amazonRecsQuery(
   return queryOptions({
     queryKey: ["books", "amazon-recs", bookId, alsoBoughtFilter, safeLimit],
     enabled: bookId.trim().length > 0,
+    refetchOnWindowFocus: false,
     queryFn: async (): Promise<AmazonRecsResponse> => {
       try {
         const params = new URLSearchParams({

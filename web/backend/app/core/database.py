@@ -1,5 +1,6 @@
 import queue
 import threading
+import time
 import sqlite3
 import pymysql
 import pymysql.cursors
@@ -8,6 +9,9 @@ from app.core.config import settings
 
 _mysql_pool: queue.LifoQueue = queue.LifoQueue(maxsize=settings.MYSQL_POOL_SIZE)
 _mysql_pool_slots = threading.BoundedSemaphore(settings.MYSQL_POOL_SIZE)
+# Skip ping() for connections used within the last 30s: avoids an extra
+# ~75ms cloud-MySQL RTT on every single pool checkout.
+_MYSQL_PING_IDLE_SECONDS = 30.0
 
 class PooledConnection:
     # Tra ket noi ve pool khi close
@@ -24,7 +28,7 @@ class PooledConnection:
         self._returned = True
         try:
             if self._connection.open:
-                _mysql_pool.put(self._connection)
+                _mysql_pool.put((self._connection, time.monotonic()))
             else:
                 self._connection.close()
         finally:
@@ -46,6 +50,8 @@ def _connect_mysql():
         cursorclass=pymysql.cursors.DictCursor,
         autocommit=True,
         connect_timeout=settings.MYSQL_POOL_TIMEOUT_SECONDS,
+        read_timeout=settings.MYSQL_POOL_TIMEOUT_SECONDS,
+        write_timeout=settings.MYSQL_POOL_TIMEOUT_SECONDS,
         **extra,
     )
 
@@ -56,15 +62,22 @@ def _get_pooled_mysql_connection():
 
     try:
         try:
-            connection = _mysql_pool.get_nowait()
+            item = _mysql_pool.get_nowait()
         except queue.Empty:
             connection = _connect_mysql()
         else:
-            try:
-                connection.ping(reconnect=True)
-            except Exception:
-                connection.close()
+            connection, last_used = item if isinstance(item, tuple) else (item, 0.0)
+            if not connection.open:
                 connection = _connect_mysql()
+            elif (time.monotonic() - last_used) >= _MYSQL_PING_IDLE_SECONDS:
+                try:
+                    connection.ping(reconnect=True)
+                except Exception:
+                    try:
+                        connection.close()
+                    except Exception:
+                        pass
+                    connection = _connect_mysql()
         return PooledConnection(connection)
     except Exception:
         _mysql_pool_slots.release()
@@ -100,7 +113,9 @@ def close_pool():
     # Dong toan bo ket noi trong pool
     while True:
         try:
-            _mysql_pool.get_nowait().close()
+            item = _mysql_pool.get_nowait()
+            conn = item[0] if isinstance(item, tuple) else item
+            conn.close()
         except queue.Empty:
             break
 

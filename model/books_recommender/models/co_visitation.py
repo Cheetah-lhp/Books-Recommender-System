@@ -15,9 +15,8 @@ Memory guard: pairs are packed as int64 ``a * (V+1) + b`` and accumulated shard 
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -95,16 +94,10 @@ def _pairs_for_chunk(
         ws = (et_l == ETYPE_WEAK) & (et_r == ETYPE_STRONG)
         ss = (et_l == ETYPE_STRONG) & (et_r == ETYPE_STRONG)
         w[ww] = decay
-        w[ws] = (
-            float(cfg["weak_strong_weight"]) if d <= near else float(cfg["weak_strong_far_weight"])
-        )
+        w[ws] = float(cfg["weak_strong_weight"]) if d <= near else float(cfg["weak_strong_far_weight"])
         w[ss] = float(cfg["strong_strong_weight"]) * decay
         positive = w > 0
-        a, b, w = (
-            item[left][positive].astype(np.int64),
-            item[right][positive].astype(np.int64),
-            w[positive],
-        )
+        a, b, w = item[left][positive].astype(np.int64), item[right][positive].astype(np.int64), w[positive]
         # symmetric table: add both directions, keep this shard's first element only
         first = np.concatenate([a, b])
         second = np.concatenate([b, a])
@@ -127,9 +120,7 @@ def _merge(
     return unique, summed
 
 
-def _top_per_item(
-    keys: np.ndarray, w: np.ndarray, num_items: int, k: int
-) -> tuple[np.ndarray, np.ndarray]:
+def _top_per_item(keys: np.ndarray, w: np.ndarray, num_items: int, k: int) -> tuple[np.ndarray, np.ndarray]:
     if len(keys) == 0:
         return keys, w
     base = np.int64(num_items + 1)
@@ -146,10 +137,7 @@ def _top_per_item(
 
 
 def fit_covisitation(
-    stream: dict[str, np.ndarray],
-    cfg: dict[str, Any],
-    num_items: int,
-    chunk_events: int = 2_000_000,
+    stream: dict[str, np.ndarray], cfg: dict[str, Any], num_items: int, chunk_events: int = 2_000_000
 ) -> dict[str, np.ndarray]:
     """Return the top-N neighbour table ``{item, neighbour, score, rank}`` (train region only)."""
     train = _train_stream(stream)
@@ -164,14 +152,8 @@ def fit_covisitation(
         acc_w = np.zeros(0, dtype=np.float32)
         for start, stop in _chunks(train["sess"], chunk_events):
             keys, weights = _pairs_for_chunk(
-                train["item"][start:stop],
-                train["etype"][start:stop],
-                train["time"][start:stop],
-                train["sess"][start:stop],
-                cfg,
-                num_items,
-                shard,
-                shards,
+                train["item"][start:stop], train["etype"][start:stop], train["time"][start:stop],
+                train["sess"][start:stop], cfg, num_items, shard, shards,
             )
             if len(keys) == 0:
                 continue
@@ -200,10 +182,8 @@ def save_neighbours(table: dict[str, np.ndarray], path: str | Path) -> None:
 
     arrow = pa.table(
         {
-            "item_idx": table["item"],
-            "neighbour_idx": table["neighbour"],
-            "score": table["score"],
-            "rank": table["rank"],
+            "item_idx": table["item"], "neighbour_idx": table["neighbour"],
+            "score": table["score"], "rank": table["rank"],
         }
     )
     pq.write_table(arrow, str(path), compression="zstd")
@@ -222,7 +202,7 @@ class CoVisitation:
         self.score = score.astype(np.float32)
 
     @classmethod
-    def load(cls, path: str | Path, num_items: int) -> CoVisitation:
+    def load(cls, path: str | Path, num_items: int) -> "CoVisitation":
         import pyarrow.parquet as pq
 
         table = pq.read_table(str(path), columns=["item_idx", "neighbour_idx", "score"])
@@ -254,7 +234,7 @@ class CoVisitation:
         for r, item in enumerate(reversed(items)):
             weight = 1.0 - r / (len(items) + 1)
             nbr, sc = self.neighbours(item)
-            for n, s in zip(nbr.tolist(), sc.tolist(), strict=True):
+            for n, s in zip(nbr.tolist(), sc.tolist()):
                 scores[n] = scores.get(n, 0.0) + weight * s
         blocked = set(int(i) for i in session_items) | (exclude or set())
         ranked = sorted(

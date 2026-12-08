@@ -116,6 +116,7 @@ class RecommendationProfile(Base):
     reading_frequency: Mapped[str | None] = mapped_column(String(64), nullable=True)
     preferred_book_length: Mapped[str | None] = mapped_column(String(64), nullable=True)
     favorite_books: Mapped[list] = mapped_column(JSON, default=list)
+    preferred_languages: Mapped[list] = mapped_column(JSON, default=list)
     reading_goal_yearly: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
@@ -139,16 +140,6 @@ class RefreshToken(Base):
     revoked: Mapped[int] = mapped_column(Integer, default=0)
 
 
-class BookSimilarity(Base):
-    __tablename__ = "book_similarity"
-    __table_args__ = (UniqueConstraint("book_id", "similar_book_id", name="uq_book_sim"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    book_id: Mapped[int] = mapped_column(Integer, index=True)
-    similar_book_id: Mapped[int] = mapped_column(Integer, index=True)
-    score: Mapped[float] = mapped_column(Float, default=0.0)
-
-
 class BrowsingHistory(Base):
     __tablename__ = "browsing_history"
     __table_args__ = (
@@ -163,6 +154,25 @@ class BrowsingHistory(Base):
     view_count: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     last_viewed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, server_default=func.now(), index=True, nullable=False
+    )
+
+
+class SessionEvent(Base):
+    """Ordered event log (NOT aggregated) used as the live input of the session recommender."""
+
+    __tablename__ = "session_events"
+    __table_args__ = (
+        Index("ix_session_events_session_created", "session_id", "created_at"),
+        Index("ix_session_events_user_created", "user_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    book_id: Mapped[str] = mapped_column(String(64), nullable=False)  # web books.id
+    event_type: Mapped[str] = mapped_column(String(8), default="weak", server_default="weak", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, server_default=func.now(), nullable=False
     )
 
 

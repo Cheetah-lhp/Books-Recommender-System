@@ -7,17 +7,36 @@ import { requireLocalAuth } from "@/lib/local-auth-middleware";
 const API_BASE =
   process.env["API_BASE"] || process.env["VITE_API_URL"] || "http://127.0.0.1:8000";
 
-function authHeaders(): HeadersInit {
+function authHeaders(browserLanguage?: string): HeadersInit {
   const auth = getRequestHeader("authorization");
-  return auth ? { Authorization: auth, "content-type": "application/json" } : { "content-type": "application/json" };
+  const acceptLang = browserLanguage || getRequestHeader("accept-language");
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (auth) headers["Authorization"] = auth;
+  if (acceptLang) headers["Accept-Language"] = acceptLang;
+  return headers;
 }
+
+const ForYouInput = z
+  .object({
+    languages: z.array(z.string()).optional(),
+    browserLanguage: z.string().optional(),
+  })
+  .optional();
 
 export const getForYou = createServerFn({ method: "POST" })
   .middleware([requireLocalAuth])
-  .handler(async () => {
-    const res = await fetch(`${API_BASE}/api/recommendations/sections`, {
-      headers: authHeaders(),
-      signal: AbortSignal.timeout(15_000),
+  .inputValidator((data: unknown) => ForYouInput.parse(data))
+  .handler(async ({ data }) => {
+    const params = new URLSearchParams();
+    for (const lang of data?.languages ?? []) {
+      if (lang.trim()) params.append("language", lang.trim());
+    }
+    const qs = params.toString();
+    const res = await fetch(`${API_BASE}/api/recommendations/sections${qs ? `?${qs}` : ""}`, {
+      headers: authHeaders(data?.browserLanguage),
+      // Backend serves stale cache instantly; cold misses are bounded by
+      // its 3s model timeout, so 6s fails fast instead of hanging.
+      signal: AbortSignal.timeout(6_000),
     });
     if (!res.ok) return { sections: [], hasProfile: false };
     const json = (await res.json()) as {
@@ -35,26 +54,9 @@ export const getForYou = createServerFn({ method: "POST" })
     return { sections, hasProfile };
   });
 
-export const getWhyThisBook = createServerFn({ method: "POST" })
-  .middleware([requireLocalAuth])
-  .inputValidator((data: unknown) => z.object({ bookId: z.string().min(1) }).parse(data))
-  .handler(async ({ data }) => {
-    const res = await fetch(`${API_BASE}/api/recommendations/sections`, {
-      headers: authHeaders(),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) return { why: null as string | null };
-    const json = (await res.json()) as {
-      sections?: { books: Array<{ book?: { id?: string }; id?: string; why?: string }> }[];
-    };
-    for (const section of json.sections ?? []) {
-      for (const item of section.books ?? []) {
-        const id = String(item.book?.id ?? item.id ?? "");
-        if (id === data.bookId) return { why: item.why ?? null };
-      }
-    }
-    return { why: null as string | null };
-  });
+// NOTE: no getWhyThisBook server function — useWhyThisBook reads the
+// already-fetched For You sections from the query cache instead of
+// recomputing the full ranking for a single "why" string.
 
 const SearchInput = z.object({ query: z.string().min(2).max(300) });
 

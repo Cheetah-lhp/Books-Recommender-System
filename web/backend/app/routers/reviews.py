@@ -5,9 +5,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
-from app.core.redis_client import cache_delete_prefix
 from app.db.models import Review, User
 from app.db.session import get_db
+from app.services.recommender import invalidate_user_recommendations
 
 router = APIRouter(prefix="/api/reviews", tags=["reviews"])
 
@@ -58,7 +58,7 @@ def upsert_review(
         db.add(row)
     db.commit()
     db.refresh(row)
-    cache_delete_prefix(f"rec:{user.id}:")
+    invalidate_user_recommendations(user.id)
     return ReviewOut(id=row.id, book_id=row.book_id, rating=row.rating, body=row.body)
 
 
@@ -73,5 +73,5 @@ def delete_review(
         raise HTTPException(status_code=404, detail="Review not found")
     db.delete(row)
     db.commit()
-    cache_delete_prefix(f"rec:{user.id}:")
+    invalidate_user_recommendations(user.id)
     return {"ok": True}

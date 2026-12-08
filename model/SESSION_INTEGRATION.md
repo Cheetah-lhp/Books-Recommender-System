@@ -41,18 +41,14 @@ gợi ý chung; không thay cho báo cáo dự đoán sách tiếp theo theo th�
 Session. Cohort test RRF này đã được xem ở thí nghiệm trước, nên kết quả tích hợp
 là bằng chứng triển khai nhanh; để công bố kết luận mạnh cần một cohort mới.
 
-## Bật trên web
+## Trạng thái trên web
 
-Dịch vụ mô hình giữ đường ALS/Content/Popularity hiện tại khi không có gate,
-bundle, Torch hoặc khi run ID không khớp. Nếu gate đạt, copy nội dung
-`artifacts/bundle/` của Session cùng `session_gate.json` vào
-`model/session_assets/`; thư mục này bị Git bỏ qua. Build recommender với
-`INSTALL_SESSION=1` để cài Torch CPU. Không cần thay đổi frontend: backend gửi
-chuỗi lượt xem/review gần đây vào endpoint `/recommend`, dịch vụ trộn ở cấp
-`work_id` và trả về giao diện cũ.
+Thí nghiệm chung cho 92 user test đủ điều kiện: RRF 4/92, Session 1/92,
+kết hợp 3/92 tại Top 10. `session_gate.json` ghi `enabled=false` vì NDCG@10
+của bản kết hợp thấp hơn RRF. Vì vậy web **không trộn Session vào đường gợi ý
+chính**. Bản `main` có endpoint `/session/recommend` và hàng gợi ý Session
+riêng; chúng phục vụ trường hợp sách tiếp theo theo thời gian.
 
-**Lưu ý:** Docker demo hiện dùng long-term run `remote-demo`, còn notebook
-đánh giá trên run full `kaggle-full-20261204T002229Z`. Gate sẽ không bật
-Session cho `remote-demo`; cần serving bundle cùng run đã đánh giá hoặc một
-đánh giá chung riêng cho `remote-demo`. Điều kiện này tránh dùng kết quả của
-một mô hình để phê duyệt mô hình khác.
+Web demo dùng bundle `remote-demo`, khác run full
+`kaggle-full-20261204T002229Z` của thí nghiệm. Đường chính dùng RRF cho user
+có lịch sử, nhưng số liệu offline full không mô tả chính xác bundle demo.

@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -11,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/lib/auth";
 import { myReviewsQuery } from "@/features/reviews/queries";
+import { availableLanguagesQuery } from "@/features/books/queries";
 import { READORA_CATEGORY_DEFS } from "@/lib/categories";
 import { booksByCategoryQuery, userBooksQuery } from "@/lib/data";
 import {
@@ -20,7 +22,8 @@ import {
   setShelf,
   type ShelfStatus,
 } from "@/lib/library";
-import { useRecommendationProfile, useSaveRecommendationProfile } from "@/lib/recommend";
+import { forYouQueryKey, useRecommendationProfile, useSaveRecommendationProfile } from "@/lib/recommend";
+import { getForYou } from "@/lib/recommend.functions";
 import { cn } from "@/lib/utils";
 
 type Step = "genres" | "goal" | "rate";
@@ -67,8 +70,10 @@ function RecommendPage() {
 
   const [step, setStep] = useState<Step>(search.step ?? "genres");
   const [genres, setGenres] = useState<string[]>([]);
+  const [languages, setLanguages] = useState<string[]>([]);
   const [goal, setGoal] = useState<string>("12");
   const [activeGenre, setActiveGenre] = useState<string>("");
+  const { data: availableLanguages = [] } = useQuery(availableLanguagesQuery());
 
   useEffect(() => {
     if (search.step) {
@@ -87,6 +92,9 @@ function RecommendPage() {
     if (profile.genres?.length) {
       setGenres(profile.genres);
       setActiveGenre((prev) => prev || profile.genres[0]!);
+    }
+    if (profile.preferred_languages?.length) {
+      setLanguages(profile.preferred_languages);
     }
     if (profile.reading_goal_yearly) setGoal(String(profile.reading_goal_yearly));
   }, [profile]);
@@ -110,6 +118,19 @@ function RecommendPage() {
   const { data: myReviews = [] } = useQuery(myReviewsQuery(user?.id ?? null));
   const { data: shelf = [] } = useQuery(userBooksQuery(user?.id ?? null));
 
+  // Warm the For You cache as soon as the user has rated enough books,
+  // so navigating to Discover does not wait on a cold model call.
+  const fetchForYou = useServerFn(getForYou);
+  const ratedCount = myReviews.length;
+  useEffect(() => {
+    if (!user || ratedCount < RATING_THRESHOLD) return;
+    void qc.prefetchQuery({
+      queryKey: forYouQueryKey(user.id),
+      queryFn: () => fetchForYou({ data: undefined }),
+      staleTime: 60 * 1000,
+    });
+  }, [user, ratedCount, qc, fetchForYou]);
+
   const ratingByBook = useMemo(() => {
     const map = new Map<string, number>();
     for (const r of myReviews) map.set(r.book_id, r.rating);
@@ -125,7 +146,6 @@ function RecommendPage() {
     return map;
   }, [shelf]);
 
-  const ratedCount = myReviews.length;
   const remaining = Math.max(0, RATING_THRESHOLD - ratedCount);
 
   const toggleGenre = (name: string) => {
@@ -134,6 +154,10 @@ function RecommendPage() {
       if (!activeGenre || !next.includes(activeGenre)) setActiveGenre(next[0] ?? "");
       return next;
     });
+  };
+
+  const toggleLanguage = (code: string) => {
+    setLanguages((prev) => (prev.includes(code) ? prev.filter((l) => l !== code) : [...prev, code]));
   };
 
   const persistGenres = async () => {
@@ -153,6 +177,7 @@ function RecommendPage() {
         reading_frequency: profile?.reading_frequency ?? null,
         preferred_book_length: profile?.preferred_book_length ?? null,
         favorite_books: profile?.favorite_books ?? [],
+        preferred_languages: languages,
         reading_goal_yearly: profile?.reading_goal_yearly ?? null,
       });
     } catch {
@@ -176,6 +201,7 @@ function RecommendPage() {
         reading_frequency: profile?.reading_frequency ?? null,
         preferred_book_length: profile?.preferred_book_length ?? null,
         favorite_books: profile?.favorite_books ?? [],
+        preferred_languages: languages,
         reading_goal_yearly: yearly,
       });
     } catch {
@@ -277,6 +303,40 @@ function RecommendPage() {
               );
             })}
           </div>
+          {availableLanguages.length > 0 ? (
+            <div className="mt-6 border-t border-border pt-5">
+              <p className="mb-3 text-sm font-semibold text-foreground">
+                Preferred reading languages <span className="font-normal text-muted-foreground">(optional — leave blank to auto-detect)</span>
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {availableLanguages.map((lang) => {
+                  const selected = languages.includes(lang.code);
+                  return (
+                    <label
+                      key={lang.code}
+                      className={cn(
+                        "flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors",
+                        selected
+                          ? "border-primary bg-primary/10 font-semibold text-foreground"
+                          : "border-border bg-background hover:border-gold",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        className="accent-[var(--primary)]"
+                        checked={selected}
+                        onChange={() => toggleLanguage(lang.code)}
+                      />
+                      <span>{lang.label}</span>
+                      {lang.count > 0 ? (
+                        <span className="text-[11px] text-muted-foreground">({lang.count.toLocaleString()})</span>
+                      ) : null}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
           <div className="mt-6 flex justify-center">
             <Button
               className="rounded-full bg-primary px-8 text-primary-foreground"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -104,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--artifacts", default="artifacts")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8001)
+    serve.add_argument("--workers", type=int, default=int(os.getenv("MODEL_WORKERS", "2") or "2"))
     return parser
 
 
@@ -125,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
                     "This run has no serving bundle. Train with model/configs/demo.yaml "
                     "or run export-serving --run-id <run_id> first."
                 )
-            serve(run_dir, args.host, args.port)
+            serve(run_dir, args.host, args.port, workers=max(1, args.workers))
             return 0
         if args.command in {"prepare", "train", "run-all"}:
             config = load_config(args.config)

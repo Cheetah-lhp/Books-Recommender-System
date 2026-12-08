@@ -7,9 +7,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
-from app.core.redis_client import cache_delete_prefix
 from app.db.models import User, UserBook
 from app.db.session import get_db
+from app.services.recommender import invalidate_user_recommendations
 
 router = APIRouter(prefix="/api/library", tags=["library"])
 
@@ -49,7 +49,7 @@ def upsert_shelf(
         db.add(row)
     db.commit()
     db.refresh(row)
-    cache_delete_prefix(f"rec:{user.id}:")
+    invalidate_user_recommendations(user.id)
     return ShelfOut(id=row.id, book_id=str(row.book_id), status=row.status)
 
 
@@ -68,5 +68,5 @@ def remove_shelf(
         raise HTTPException(status_code=404, detail="Not on shelf")
     db.delete(row)
     db.commit()
-    cache_delete_prefix(f"rec:{user.id}:")
+    invalidate_user_recommendations(user.id)
     return {"ok": True}

@@ -4,12 +4,75 @@ from pathlib import Path
 from typing import Any
 
 from books_recommender.artifacts import update_manifest, write_json
-from books_recommender.evaluation.metrics import spark_catalog_coverage, spark_ranking_metrics
+from books_recommender.evaluation.metrics import (
+    catalog_metrics,
+    spark_language_metrics,
+    spark_ranking_metrics,
+)
 from books_recommender.models.als import als_candidates, load_als
 from books_recommender.models.content import content_candidates
 from books_recommender.models.hybrid import exclude_seen_and_rank, hybrid_candidates
 from books_recommender.models.item_item import item_item_candidates
 from books_recommender.models.popularity import popularity_candidates
+
+
+def _slice_recall(predictions, truth, train, k: int) -> dict[str, float]:
+    from pyspark.sql import functions as F
+
+    top = predictions.filter(F.col("rank") <= int(k)).select("user_id", "item_idx")
+    hits = top.join(truth.select("user_id", "item_idx"), ["user_id", "item_idx"]).withColumn(
+        "hit", F.lit(1)
+    )
+    user_activity = (
+        train.groupBy("user_id")
+        .agg(F.count(F.lit(1)).alias("activity"))
+        .withColumn(
+            "bucket",
+            F.when(F.col("activity") < 10, "5-9")
+            .when(F.col("activity") < 50, "10-49")
+            .otherwise("50+"),
+        )
+    )
+    user_truth = (
+        truth.join(user_activity, "user_id").groupBy("bucket").agg(F.count(F.lit(1)).alias("truth"))
+    )
+    user_hits = (
+        hits.join(user_activity, "user_id").groupBy("bucket").agg(F.count(F.lit(1)).alias("hits"))
+    )
+    user_rows = user_truth.join(user_hits, "bucket", "left").fillna(0, subset=["hits"]).collect()
+
+    item_popularity = train.groupBy("item_idx").agg(F.count(F.lit(1)).alias("popularity"))
+    item_truth = (
+        truth.join(item_popularity, "item_idx", "left")
+        .fillna(0, subset=["popularity"])
+        .withColumn(
+            "bucket",
+            F.when(F.col("popularity") < 5, "0-4")
+            .when(F.col("popularity") < 50, "5-49")
+            .otherwise("50+"),
+        )
+    )
+    item_totals = item_truth.groupBy("bucket").agg(F.count(F.lit(1)).alias("truth"))
+    item_hits = (
+        hits.join(item_truth.select("user_id", "item_idx", "bucket"), ["user_id", "item_idx"])
+        .groupBy("bucket")
+        .agg(F.count(F.lit(1)).alias("hits"))
+    )
+    item_rows = item_totals.join(item_hits, "bucket", "left").fillna(0, subset=["hits"]).collect()
+
+    result = {
+        f"user_activity/{row['bucket']}/recall@{k}": float(row["hits"] / row["truth"])
+        for row in user_rows
+        if row["truth"]
+    }
+    result.update(
+        {
+            f"item_popularity/{row['bucket']}/recall@{k}": float(row["hits"] / row["truth"])
+            for row in item_rows
+            if row["truth"]
+        }
+    )
+    return result
 
 
 def evaluate_run(spark, config: dict[str, Any], run_dir: Path) -> dict[str, Any]:
@@ -18,34 +81,13 @@ def evaluate_run(spark, config: dict[str, Any], run_dir: Path) -> dict[str, Any]
     processed = Path(config["paths"]["processed"])
     interactions = spark.read.parquet(str(processed / "interactions")).cache()
     books = spark.read.parquet(str(processed / "books")).cache()
+    train = interactions.filter(F.col("split") == "train").cache()
     split_name = config["evaluation"]["split"]
-    truth_all = interactions.filter(F.col("split") == split_name).select("user_id", "item_idx")
-    user_limit = config["evaluation"].get("max_users")
-    if user_limit is not None:
-        user_limit = int(user_limit)
-        if user_limit <= 0:
-            raise ValueError("evaluation.max_users must be positive")
-        users = (
-            truth_all.select("user_id")
-            .distinct()
-            .orderBy(F.xxhash64("user_id", F.lit(int(config["seed"]))), "user_id")
-            .limit(user_limit)
-            .cache()
-        )
-        truth = truth_all.join(users, "user_id", "inner").cache()
-        train = interactions.filter(F.col("split") == "train").join(users, "user_id").cache()
-    else:
-        truth = truth_all.cache()
-        users = truth.select("user_id").distinct().cache()
-        train = interactions.filter(F.col("split") == "train").cache()
-    ks = sorted({int(value) for value in config["evaluation"]["ks"]})
-    if not ks or any(k <= 0 for k in ks):
-        raise ValueError("evaluation.ks must contain positive integers")
+    truth = interactions.filter(F.col("split") == split_name).select("user_id", "item_idx").cache()
+    users = truth.select("user_id").distinct().cache()
+    ks = [int(value) for value in config["evaluation"]["ks"]]
     max_k = max(ks)
-    evaluation_dir = run_dir / "evaluation"
-    if user_limit is not None:
-        evaluation_dir /= f"smoke-{user_limit}"
-    prediction_dir = evaluation_dir / "predictions"
+    prediction_dir = run_dir / "evaluation" / "predictions"
     predictions: dict[str, Any] = {}
 
     popularity_path = run_dir / "models" / "popularity" / "global"
@@ -118,9 +160,6 @@ def evaluate_run(spark, config: dict[str, Any], run_dir: Path) -> dict[str, Any]
 
     report: dict[str, Any] = {
         "split": split_name,
-        "scope": "smoke" if user_limit is not None else "all_users",
-        "max_users": user_limit,
-        "ks": ks,
         "users": users.count(),
         "truth_items": truth.count(),
         "models": {},
@@ -128,13 +167,20 @@ def evaluate_run(spark, config: dict[str, Any], run_dir: Path) -> dict[str, Any]
     for name, frame in predictions.items():
         frame.write.mode("overwrite").parquet(str(prediction_dir / name))
         metrics = spark_ranking_metrics(frame, truth, ks)
-        metrics.update(spark_catalog_coverage(frame, books, ks))
+        metrics.update(catalog_metrics(frame, train, books, max_k))
+        metrics.update(spark_language_metrics(frame, truth, train, books, max_k))
+        metrics.update(_slice_recall(frame, truth, train, max_k))
+        if name == "hybrid":
+            candidate_hits = (
+                frame.select("user_id", "item_idx").join(truth, ["user_id", "item_idx"]).count()
+            )
+            metrics["candidate_recall"] = (
+                float(candidate_hits / report["truth_items"]) if report["truth_items"] else 0.0
+            )
         report["models"][name] = metrics
 
-    metrics_path = evaluation_dir / "metrics.json" if user_limit is not None else run_dir / "metrics.json"
-    write_json(metrics_path, report)
-    if user_limit is None:
-        update_manifest(run_dir, status="evaluated", metrics="metrics.json")
+    write_json(run_dir / "metrics.json", report)
+    update_manifest(run_dir, status="evaluated", metrics="metrics.json")
     for frame in (als_for_hybrid, content_for_hybrid, popularity_for_hybrid):
         if frame is not None:
             frame.unpersist()

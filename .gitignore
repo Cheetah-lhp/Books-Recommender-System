@@ -1,10 +1,6 @@
 logs/
 artifacts/
 data/checkpoints/
-/data/processed/
-/data/demo_catalog.db
-/build/
-/src/*.egg-info/
 .venv/
 .vscode/
 .env
@@ -22,4 +18,7 @@ Analysis.ipynb
 .cursor/
 data/raw_data/
 data/data_v1/
-/model/session_assets/
+# session hybrid: generated dataset, model bundle and kaggle work dirs
+data/processed/
+model/session_assets/
+kaggle/

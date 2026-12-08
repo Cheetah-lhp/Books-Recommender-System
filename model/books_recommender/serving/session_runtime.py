@@ -5,9 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -17,12 +16,7 @@ from books_recommender.session.hybrid import rrf_fuse
 logger = logging.getLogger(__name__)
 
 ETYPE_CODES = {"weak": 1, "strong": 2}
-REQUIRED_FILES = (
-    "manifest.json",
-    "covis_neighbors.parquet",
-    "vocab_items.parquet",
-    "vocab_aliases.parquet",
-)
+REQUIRED_FILES = ("manifest.json", "covis_neighbors.parquet", "vocab_items.parquet", "vocab_aliases.parquet")
 
 
 class SessionBundleError(RuntimeError):
@@ -41,9 +35,7 @@ class SessionHybridRecommender:
             raise SessionBundleError(f"Session bundle {bundle} is missing: {', '.join(missing)}")
         import pyarrow.parquet as pq
 
-        self.manifest: dict[str, Any] = json.loads(
-            (bundle / "manifest.json").read_text(encoding="utf-8")
-        )
+        self.manifest: dict[str, Any] = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
         self.num_items = int(self.manifest["num_items"])
         self.max_len = int(self.manifest.get("max_len", 30))
         self.gap_hours = float(self.manifest.get("session_gap_hours", 168))
@@ -58,9 +50,7 @@ class SessionHybridRecommender:
         self._alias[aliases["book_id"].to_numpy(np.int64)] = aliases["item_idx"].to_numpy(np.int32)
         items = pq.read_table(bundle / "vocab_items.parquet").to_pandas().sort_values("item_idx")
         self._canonical = np.zeros(self.num_items + 1, dtype=np.int64)
-        self._canonical[items["item_idx"].to_numpy(np.int64)] = items["canonical_book_id"].to_numpy(
-            np.int64
-        )
+        self._canonical[items["item_idx"].to_numpy(np.int64)] = items["canonical_book_id"].to_numpy(np.int64)
 
         self.covis = CoVisitation.load(bundle / "covis_neighbors.parquet", self.num_items)
         self.sasrec = None
@@ -136,19 +126,15 @@ class SessionHybridRecommender:
         window[0, self.max_len - len(items) :] = items
         kinds[0, self.max_len - len(items) :] = types
         blocked = [i for i in {*items, *exclude} if 0 < i <= self.num_items]
-        with self._lock, torch.inference_mode():
-            logits = self.sasrec.scores(torch.from_numpy(window), torch.from_numpy(kinds)).float()[
-                0
-            ]
+        # No global lock: eval-mode inference under inference_mode is thread-safe,
+        # so concurrent /session/recommend calls now score in parallel.
+        with torch.inference_mode():
+            logits = self.sasrec.scores(torch.from_numpy(window), torch.from_numpy(kinds)).float()[0]
             if blocked:
                 logits[torch.tensor(blocked)] = float("-inf")
             logits[0] = float("-inf")
             values, ids = torch.topk(logits, k=min(self.candidates, len(logits) - 1))
-        return [
-            int(i)
-            for i, v in zip(ids.tolist(), values.tolist(), strict=True)
-            if np.isfinite(v)
-        ]
+        return [int(i) for i, v in zip(ids.tolist(), values.tolist()) if np.isfinite(v)]
 
     def recommend(
         self,
@@ -168,16 +154,10 @@ class SessionHybridRecommender:
         if not items:
             return {**base, "books": [], "degraded": self.sasrec is None, "mode": "empty"}
 
-        cov = [
-            i
-            for i, _ in self.covis.recommend(
-                items, last_n=self.covis_last_n, exclude=exclude, top_n=self.candidates
-            )
-        ]
+        cov = [i for i, _ in self.covis.recommend(items, last_n=self.covis_last_n, exclude=exclude,
+                                                   top_n=self.candidates)]
         sas = self._sasrec_ranked(items, types, exclude)
-        fused = rrf_fuse(
-            cov, sas, k=self.rrf_k, w_sas=self.rrf_w, limit=limit, exclude=exclude | set(items)
-        )
+        fused = rrf_fuse(cov, sas, k=self.rrf_k, w_sas=self.rrf_w, limit=limit, exclude=exclude | set(items))
         reasons = {
             "both": "Co-viewed in similar sessions and predicted as your next read.",
             "covisitation": "Readers often pick this together with what you just viewed.",

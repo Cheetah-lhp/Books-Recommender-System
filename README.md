@@ -128,8 +128,13 @@ thể khôi phục từ Output đã lưu sau khi phiên Kaggle ngắt.
 
 [Kết quả RRF offline](model/RRF_RESULTS.md) ghi lại số liệu validation/test.
 [Notebook và hướng dẫn tích hợp Session](model/SESSION_INTEGRATION.md) đánh giá
-RRF và Session trên cùng user, rồi xuất điều kiện bật. Web giữ đường hiện tại
-cho đến khi điều kiện này đạt và artifacts của đúng run được gắn.
+RRF và Session trên cùng user, rồi xuất điều kiện bật. Web demo hiện dùng RRF
+để xếp hạng ứng viên ALS/Content/Popularity khi có lịch sử, còn cold start giữ
+weighted. Đặt `ML_RANKER=weighted` trong `.env` để trở lại cách xếp hạng cũ;
+`GET /health` của model cho biết ranker đang chọn. Bundle demo `remote-demo`
+khác run full Kaggle nên không dùng số liệu offline full để tuyên bố hiệu quả
+của web. Session trên `main` có endpoint và hàng gợi ý riêng, chưa trộn vào
+đường RRF vì gate tích hợp chưa đạt.
 
 ## Đánh giá offline
 

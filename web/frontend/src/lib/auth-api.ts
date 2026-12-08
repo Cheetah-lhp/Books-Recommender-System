@@ -142,28 +142,5 @@ export async function authFetch(input: string, init: RequestInit = {}) {
     }
   }
 
-  // Ghi log ho tro kiem tra he thong
-  if (typeof input === "string" && (input.includes("/api/library") || input.includes("/api/auth") || input.includes("/api/users/me"))) {
-    fetch("http://127.0.0.1:7460/ingest/b819d754-3046-494d-a58c-7e31ffe6c52a", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "829bc3" },
-      body: JSON.stringify({
-        sessionId: "829bc3",
-        runId: "pre-fix",
-        hypothesisId: "A",
-        location: "auth-api.ts:authFetch",
-        message: "authFetch result",
-        data: {
-          path: input,
-          method: init.method ?? "GET",
-          hasToken: Boolean(token),
-          tokenLen: token?.length ?? 0,
-          status: res.status,
-          hasStoredUser: Boolean(getStoredUser()),
-        },
-        timestamp: Date.now(),
-      }),
-    }).catch(() => {});
-  }
   return res;
 }

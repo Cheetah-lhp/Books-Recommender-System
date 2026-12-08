@@ -7,8 +7,8 @@ Example from the slide: rank_cov 4 -> 1/14 = 0.071; rank_sas 1 -> 0.6/11 = 0.055
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Sequence
 
 
 @dataclass(frozen=True)
@@ -45,9 +45,7 @@ def rrf_fuse(
     fused: list[FusedItem] = []
     for item in dict.fromkeys([*cov_rank, *sas_rank]):
         rc, rs = cov_rank.get(item), sas_rank.get(item)
-        score = (1.0 / (k + rc) if rc is not None else 0.0) + (
-            w_sas / (k + rs) if rs is not None else 0.0
-        )
+        score = (1.0 / (k + rc) if rc is not None else 0.0) + (w_sas / (k + rs) if rs is not None else 0.0)
         fused.append(FusedItem(item, score, rc, rs))
     fused.sort(key=lambda f: (-f.score, f.item))
     return fused[:limit]

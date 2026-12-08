@@ -81,8 +81,10 @@ def validate_raw_files(config: dict[str, Any]) -> dict[str, Path]:
 
 
 def _build_catalog(spark, paths: dict[str, Path], config: dict[str, Any]):
+    from itertools import chain
     from pyspark.sql import Window
     from pyspark.sql import functions as F
+    from books_recommender.data.languages import LANGUAGE_MAPPING, MISSING_LANGUAGE_VALUES
 
     if config["data"]["source"] in PARQUET_SOURCES:
         from books_recommender.data.sample import catalog_sources
@@ -283,8 +285,32 @@ def _build_catalog(spark, paths: dict[str, Path], config: dict[str, Any]):
         )
         .dropDuplicates(["work_id"])
     )
-    edition_to_work = mapped.select("edition_id", "work_id", "item_idx").dropDuplicates(
-        ["edition_id"]
+    lang_map = F.create_map([F.lit(x) for x in chain(*LANGUAGE_MAPPING.items())])
+    raw_lang = F.lower(F.trim(F.coalesce(F.col("language_code"), F.lit(""))))
+    base_lang = F.split(F.regexp_replace(raw_lang, "_", "-"), "-").getItem(0)
+    normalized_lang = F.when(
+        raw_lang.isin(*sorted(MISSING_LANGUAGE_VALUES))
+        | raw_lang.contains(",")
+        | base_lang.isin(*sorted(MISSING_LANGUAGE_VALUES)),
+        F.lit("unknown"),
+    ).otherwise(F.coalesce(lang_map[base_lang], base_lang))
+
+    edition_to_work = (
+        mapped.join(support, "edition_id", "left")
+        .select(
+            "edition_id",
+            "work_id",
+            "item_idx",
+            normalized_lang.alias("language_code"),
+            F.coalesce(
+                F.col("edition_support"),
+                F.expr("try_cast(ratings_count as bigint)"),
+                F.lit(0),
+            )
+            .cast("long")
+            .alias("edition_support"),
+        )
+        .dropDuplicates(["edition_id"])
     )
     return catalog, edition_to_work, book_map
 
@@ -311,8 +337,10 @@ def _build_interactions(
     book_map,
     config: dict[str, Any],
 ):
+    from itertools import chain
     from pyspark.sql import Window
     from pyspark.sql import functions as F
+    from books_recommender.data.languages import LANGUAGE_MAPPING, MISSING_LANGUAGE_VALUES
 
     if config["data"]["source"] in PARQUET_SOURCES:
         from books_recommender.data.sample import interaction_source
@@ -341,7 +369,7 @@ def _build_interactions(
                 "original_book_id",
                 "inner",        
             )
-            .join(edition_to_work, "edition_id", "inner")
+            .join(edition_to_work.select("edition_id", "work_id", "item_idx"), "edition_id", "inner")
             .select(
                 "user_id",
                 "work_id",
@@ -373,7 +401,7 @@ def _build_interactions(
                 F.col("is_read").cast("boolean"),
                 F.col("is_reviewed").cast("boolean"),
             )
-            .join(edition_to_work, "edition_id", "inner")
+            .join(edition_to_work.select("edition_id", "work_id", "item_idx"), "edition_id", "inner")
             .groupBy("user_id", "work_id", "item_idx")
             .agg(
                 F.max("rating").alias("rating"),
