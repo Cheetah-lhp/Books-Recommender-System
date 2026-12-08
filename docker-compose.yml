@@ -62,13 +62,18 @@ services:
     build:
       context: .
       dockerfile: model/Dockerfile
+      args:
+        INSTALL_SESSION: "${INSTALL_SESSION:-0}"
     environment:
       - ML_CATALOG_URL=http://backend:8000
       - ML_API_KEY=${ML_API_KEY:-}
+      - SESSION_ASSETS_DIR=/app/session_assets
+      - SESSION_GATE_FILE=/app/session_assets/session_gate.json
     ports:
       - "${RECOMMENDER_PORT:-8001}:8001"
     volumes:
       - ./model/demo_assets:/app/demo_assets:ro
+      - ./model/session_assets:/app/session_assets:ro
       - recommender_artifacts:/app/artifacts
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8001/health"]

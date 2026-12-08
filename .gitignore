@@ -22,3 +22,4 @@ Analysis.ipynb
 .cursor/
 data/raw_data/
 data/data_v1/
+/model/session_assets/

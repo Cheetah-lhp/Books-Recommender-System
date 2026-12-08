@@ -1,6 +1,7 @@
 FROM python:3.11-slim
 
 ARG INSTALL_TRAIN=0
+ARG INSTALL_SESSION=0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
@@ -22,6 +23,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       python -c "import subprocess,sys,tomllib; p=tomllib.load(open('pyproject.toml','rb'))['project']; subprocess.check_call([sys.executable,'-m','pip','install',*p['dependencies'],*p['optional-dependencies']['serve']])"; \
     fi \
     && pip install --no-deps .
+RUN if [ "$INSTALL_SESSION" = "1" ]; then \
+      python -m pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu; \
+    fi
 COPY scripts/setup_demo.py ./scripts/setup_demo.py
 COPY model/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

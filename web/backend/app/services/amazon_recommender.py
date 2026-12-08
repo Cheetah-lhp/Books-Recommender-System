@@ -269,6 +269,7 @@ def record_book_view(
 
     if uid:
         cache_delete_prefix(f"amazon:browsing:u:{uid}:")
+        cache_delete_prefix(f"rec:{uid}:")
     if sid:
         cache_delete_prefix(f"amazon:browsing:s:{sid}:")
 

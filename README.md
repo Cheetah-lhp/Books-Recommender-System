@@ -126,9 +126,10 @@ cần gửi là `validation-500/rrf_validation_report.json` và
 `/kaggle/working/books-results/rrf_experiment/<run_id>/`. Cache từng nguồn có
 thể khôi phục từ Output đã lưu sau khi phiên Kaggle ngắt.
 
-[Kết quả RRF offline và trạng thái tích hợp](model/RRF_RESULTS.md) ghi lại số liệu
-validation/test mới. Đường gợi ý web sẽ được cập nhật sau khi tích hợp nhánh mô
-hình còn lại của nhóm.
+[Kết quả RRF offline](model/RRF_RESULTS.md) ghi lại số liệu validation/test.
+[Notebook và hướng dẫn tích hợp Session](model/SESSION_INTEGRATION.md) đánh giá
+RRF và Session trên cùng user, rồi xuất điều kiện bật. Web giữ đường hiện tại
+cho đến khi điều kiện này đạt và artifacts của đúng run được gắn.
 
 ## Đánh giá offline
 

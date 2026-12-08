@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
+import app.repositories.book_repo as repo
 from app.core.database import get_conn
 from app.db.models import (
+    BrowsingHistory,
     NotInterestedBook,
     RecommendationFeedback,
     RecommendationProfile,
@@ -19,7 +22,6 @@ from app.db.models import (
 )
 from app.services import ml_client
 from app.services.book_service import format_book
-import app.repositories.book_repo as repo
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,7 @@ class Signals:
     hidden: list[str] = field(default_factory=list)
     disliked_book_ids: list[str] = field(default_factory=list)
     liked_book_ids: list[str] = field(default_factory=list)
+    session_events: list[dict[str, str]] = field(default_factory=list)
 
 
 def _parse_tags(raw: Any) -> list[str]:
@@ -60,7 +63,34 @@ def collect_signals(db: Session, user_id: str) -> Signals:
     shelves = db.query(UserBook).filter(UserBook.user_id == user_id).all()
     reviews = db.query(Review).filter(Review.user_id == user_id).all()
     hidden = db.query(NotInterestedBook).filter(NotInterestedBook.user_id == user_id).all()
-    feedback = db.query(RecommendationFeedback).filter(RecommendationFeedback.user_id == user_id).all()
+    feedback = (
+        db.query(RecommendationFeedback)
+        .filter(RecommendationFeedback.user_id == user_id)
+        .all()
+    )
+    recent_views = (
+        db.query(BrowsingHistory)
+        .filter(BrowsingHistory.user_id == user_id)
+        .order_by(BrowsingHistory.last_viewed_at.desc())
+        .limit(30)
+        .all()
+    )
+
+    def utc(value: datetime) -> datetime:
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+    cutoff = datetime.now(UTC) - timedelta(hours=168)
+    timed_events = [
+        (utc(row.last_viewed_at), str(row.book_id), "weak")
+        for row in recent_views
+        if row.last_viewed_at and utc(row.last_viewed_at) >= cutoff
+    ]
+    timed_events.extend(
+        (utc(row.created_at), str(row.book_id), "strong")
+        for row in reviews
+        if row.created_at and (row.rating or 0) >= 4 and utc(row.created_at) >= cutoff
+    )
+    timed_events.sort(key=lambda event: (event[0], event[1]))
 
     positive = [str(r.book_id) for r in reviews if (r.rating or 0) >= 4]
     return Signals(
@@ -76,6 +106,10 @@ def collect_signals(db: Session, user_id: str) -> Signals:
         hidden=[str(h.book_id) for h in hidden],
         disliked_book_ids=[str(f.book_id) for f in feedback if f.feedback == "not_for_me"],
         liked_book_ids=[str(f.book_id) for f in feedback if f.feedback == "good"],
+        session_events=[
+            {"book_id": book_id, "event_type": kind}
+            for _, book_id, kind in timed_events[-30:]
+        ],
     )
 
 
@@ -100,6 +134,7 @@ def _web_ids_from_signals(signals: Signals) -> list[str]:
                 *signals.liked_book_ids,
                 *signals.disliked_book_ids,
                 *signals.hidden,
+                *[event["book_id"] for event in signals.session_events],
             ]
         )
     )
@@ -124,6 +159,7 @@ def _resolve_id_map(web_ids: list[str]) -> dict[str, str]:
 
 def _payload_from_signals(signals: Signals, user_id: Optional[str], limit: int) -> dict[str, Any]:
     web_ids = _web_ids_from_signals(signals)
+    id_map = _resolve_id_map(web_ids)
     return {
         "userId": user_id,
         "preferences": {
@@ -139,7 +175,12 @@ def _payload_from_signals(signals: Signals, user_id: Optional[str], limit: int) 
         },
         "candidates": [],
         "limit": limit,
-        "id_map": _resolve_id_map(web_ids),
+        "id_map": id_map,
+        "session_events": [
+            {"book_id": id_map[event["book_id"]], "event_type": event["event_type"]}
+            for event in signals.session_events
+            if event["book_id"] in id_map
+        ],
     }
 
 
