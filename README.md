@@ -126,6 +126,10 @@ cần gửi là `validation-500/rrf_validation_report.json` và
 `/kaggle/working/books-results/rrf_experiment/<run_id>/`. Cache từng nguồn có
 thể khôi phục từ Output đã lưu sau khi phiên Kaggle ngắt.
 
+[Kết quả RRF offline và trạng thái tích hợp](model/RRF_RESULTS.md) ghi lại số liệu
+validation/test mới. Đường gợi ý web sẽ được cập nhật sau khi tích hợp nhánh mô
+hình còn lại của nhóm.
+
 ## Đánh giá offline
 
 Bộ đánh giá xuất `recall@K`, `ndcg@K` và `catalog_coverage@K` cho các giá trị K
