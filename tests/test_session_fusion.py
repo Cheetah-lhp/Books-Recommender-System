@@ -23,9 +23,15 @@ from books_recommender.evaluation.session_joint import (  # noqa: E402
     compare_cached_runs,
     load_rrf_cache,
 )
+from books_recommender.session.data import SessionData  # noqa: E402
+from books_recommender.session.hybrid import rrf_fuse  # noqa: E402
 
 
 class SessionFusionTests(unittest.TestCase):
+    def test_session_package_imports_without_training_modules(self):
+        self.assertTrue(callable(rrf_fuse))
+        self.assertTrue(callable(SessionData))
+
     def test_validation_selection_and_common_test_gate(self):
         truth = {"u1": "a", "u2": "b"}
         incumbent = {"u1": ["x", "a"], "u2": ["x"]}
