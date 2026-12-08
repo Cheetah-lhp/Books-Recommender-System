@@ -17,6 +17,10 @@ Gắn đủ bốn nguồn:
 
 Kaggle có thể gắn Output của version mới nhất thay vì version trong URL.
 Cell kiểm tra Input sẽ dừng nếu thiếu bundle hoặc sai run ID `session-20261203-215234`.
+Hai Dataset `brs-*` không chứa cache RRF. Input RRF phải có `spec.json`,
+`selected_rrf.json` cùng các thư mục ứng viên `als`, `content`, `popularity`
+cho cả validation và test. Notebook tìm cache theo nội dung `spec.json`
+để không phụ thuộc tên thư mục Kaggle gắn vào.
 Khi không thể gắn Output Session, đặt `TRAIN_SESSION_IF_MISSING=True` để notebook
 train lại từ hai Dataset đầu; bước này có thể mất khoảng hai giờ. Mặc định là
 `False` để tránh chạy lại ngoài ý muốn. Bật Internet để notebook lấy package
