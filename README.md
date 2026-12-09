@@ -1,5 +1,7 @@
 # Hệ thống gợi ý sách
 
+[Train mới trên Kaggle: hai lượt train/validation và test/export](model/RETRAIN_V2.md).
+
 Quy trình xây dựng mô hình gợi ý sách từ dữ liệu Goodreads (Popularity, ALS,
 Content dựa trên TF-IDF và Hybrid), cùng ứng dụng web Readora.
 

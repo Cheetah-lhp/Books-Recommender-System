@@ -61,6 +61,9 @@ class DemoRecommender:
             raise ValueError("ranker must be weighted or rrf")
         self.ranker = ranker
         self.manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+        if self.manifest.get("ranking") == "experiment_rrf":
+            self.ranker = "experiment_rrf"
+        self.neighbors = None
         if self.manifest.get("book_id_namespace") != "book_id_csv":
             raise ValueError("Unsupported serving ID namespace; re-export the model.")
         self.items = ds.dataset(bundle / "items", format="parquet").to_table().to_pylist()
@@ -161,6 +164,20 @@ class DemoRecommender:
         self.content_candidate_count = int(self.manifest.get("content_candidates", 300))
         self.als_candidate_count = int(self.manifest.get("als_candidates", 300))
         self.pop_order = np.argsort(-self.popularity)  # precomputed, not per-request
+        if (bundle / "item_neighbors").is_dir():
+            table = ds.dataset(bundle / "item_neighbors", format="parquet").to_table(
+                columns=["item_idx", "neighbor_idx", "similarity"]
+            )
+            nr, nc, nv = [], [], []
+            for row in table.to_pylist():
+                a, b = self.positions.get(row["item_idx"]), self.positions.get(row["neighbor_idx"])
+                if a is not None and b is not None:
+                    nr.append(a)
+                    nc.append(b)
+                    nv.append(row["similarity"])
+            self.neighbors = sparse.csr_matrix(
+                (nv, (nr, nc)), shape=(len(self.items), len(self.items)), dtype=np.float32
+            )
         self.item_genres: list[list[set[str]]] = [
             [_terms(g) for g in row["genres"]] for row in self.items
         ]
@@ -347,7 +364,8 @@ class DemoRecommender:
                     content_all[list(excluded)] = -np.inf
                 content_all[~language_allowed] = -np.inf
                 content_ranked = [
-                    int(p) for p in _topk_indices(content_all, self.content_candidate_count)
+                    int(p)
+                    for p in _topk_indices(content_all, self.content_candidate_count)
                     if np.isfinite(content_all[p]) and content_all[p] > 0
                 ]
                 source_rankings["content"] = content_ranked
@@ -360,11 +378,28 @@ class DemoRecommender:
                     als_all[list(excluded)] = -np.inf
                 als_all[~language_allowed] = -np.inf
                 als_ranked = [
-                    int(p) for p in _topk_indices(als_all, self.als_candidate_count)
+                    int(p)
+                    for p in _topk_indices(als_all, self.als_candidate_count)
                     if np.isfinite(als_all[p])
                 ]
                 source_rankings["als"] = als_ranked
                 pool.update(als_ranked)
+
+            if self.neighbors is not None and seeds:
+                profile = np.zeros(len(self.items), dtype=np.float32)
+                for pos, strength in seeds.items():
+                    profile[pos] = min(3.0, max(1.0, strength / 3.0))
+                neighbor_scores = np.asarray(self.neighbors.T @ profile).ravel()
+                neighbor_scores[~language_allowed] = -np.inf
+                if excluded:
+                    neighbor_scores[list(excluded)] = -np.inf
+                neighbors = [
+                    int(p)
+                    for p in _topk_indices(neighbor_scores, 1000)
+                    if np.isfinite(neighbor_scores[p]) and neighbor_scores[p] > 0
+                ]
+                source_rankings["item_item"] = neighbors
+                pool.update(neighbors)
 
             if not seeds:
                 desired = [_terms(g) for g in preferences.get("genres", [])]
@@ -423,14 +458,19 @@ class DemoRecommender:
         options = self.manifest["hybrid"]
         content_norm = _normalize(content, content > 0)
         pop_norm = _normalize(self.popularity[candidate_positions], np.ones(len(candidates), bool))
-        use_rrf = (
-            self.ranker == "rrf"
-            and has_als
-            and content_profile is not None
-            and not requested
+        experiment_rrf = self.ranker == "experiment_rrf" and bool(seeds) and not requested
+        use_rrf = experiment_rrf or (
+            self.ranker == "rrf" and has_als and content_profile is not None and not requested
         )
         if use_rrf:
-            fused = reciprocal_rank_scores(source_rankings)
+            if experiment_rrf:
+                fused = {}
+                for source, weight in self.manifest["experiment_weights"].items():
+                    key = "als" if source.startswith("als") else source
+                    for rank, pos in enumerate(source_rankings.get(key, []), 1):
+                        fused[pos] = fused.get(pos, 0.0) + weight / (60 + rank)
+            else:
+                fused = reciprocal_rank_scores(source_rankings)
             scores = np.array([fused.get(int(p), 0.0) for p in candidate_positions])
         elif has_als:
             als_norm = _normalize(als, self.has_factor[candidate_positions])
@@ -450,13 +490,11 @@ class DemoRecommender:
         # Language boosts were calibrated for scores in [0, 1]. RRF scores are
         # approximately 1/(k+rank), so keep the same relative boost strength.
         language_boost_scale = 1.0 / (RANK_CONSTANT + 1) if use_rrf else 1.0
-        if not hard_langs and self.has_language_metadata:
+        if not hard_langs and self.has_language_metadata and not experiment_rrf:
             if history_lang_dist:
                 for i, p in enumerate(candidate_positions):
                     langs = self.item_languages[int(p)]
-                    match = max(
-                        (history_lang_dist.get(lang, 0.0) for lang in langs), default=0.0
-                    )
+                    match = max((history_lang_dist.get(lang, 0.0) for lang in langs), default=0.0)
                     scores[i] += self.history_boost * match * language_boost_scale
             elif effective_browser_langs:
                 browser_set = set(effective_browser_langs)
@@ -493,6 +531,6 @@ class DemoRecommender:
             "mapped_candidates": mapped_candidates,
             "id_namespace": id_namespace,
             "mode": "rerank" if requested else "retrieve",
-            "ranking": "rrf" if use_rrf else "weighted",
+            "ranking": self.ranker if use_rrf else "weighted",
             "language_filter": hard_langs,
         }
