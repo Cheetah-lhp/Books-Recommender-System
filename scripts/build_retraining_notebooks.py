@@ -91,13 +91,22 @@ DATA = """if not (ROOT / "experiment.json").is_file():
     tables = ("books", "works", "authors", "genres", "book_authors_map", "interactions")
     def table_root(p):
         return all(any((p/t).glob("*.parquet")) for t in tables)
+    def real_root(p):
+        if not table_root(p):
+            return False
+        for t in tables:
+            for part in (p/t).glob("*.parquet"):
+                with part.open("rb") as f:
+                    if f.read(4) != b"PAR1":
+                        return False
+        return True
     if DATA_ROOT:
         raw = Path(DATA_ROOT)
     elif MODE == "sample":
         subprocess.run(["git", "-C", str(CODE), "sparse-checkout", "add", "data/samples_data"], env=env, check=True)
         raw = CODE / "data/samples_data"
     else:
-        found = sorted({p.parent for p in Path("/kaggle/input").rglob("books") if p.is_dir() and table_root(p.parent)})
+        found = sorted({p.parent for p in Path("/kaggle/input").rglob("books") if p.is_dir() and real_root(p.parent)})
         raw = found[0] if len(found) == 1 else None
         if raw is None:
             assert FETCH_FULL_LFS, "Không thấy đúng 1 bộ Parquet: đặt DATA_ROOT hoặc FETCH_FULL_LFS=True"
