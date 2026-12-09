@@ -10,6 +10,7 @@ from books_recommender.retraining import (
     SOURCES,
     cache,
     checkpoint,
+    export,
     fused,
     metrics,
     read,
@@ -141,7 +142,12 @@ def test_tiny_spark_training_cache_report(tmp_path):
         ):
             data.write.parquet(str(tmp_path / name / "interactions"))
             books.write.parquet(str(tmp_path / name / "books"))
-            write_json(tmp_path / name / "manifest.json", {"books": 8})
+            spark.createDataFrame(
+                [(i, str(i), i) for i in range(1, 9)], "edition_id int,work_id string,item_idx int"
+            ).write.parquet(str(tmp_path / name / "edition_to_work"))
+            write_json(
+                tmp_path / name / "manifest.json", {"books": 8, "book_id_namespace": "book_id_csv"}
+            )
         for source in SOURCES:
             train(spark, tmp_path, source)
             cache(spark, tmp_path, "validation", source)
@@ -156,5 +162,24 @@ def test_tiny_spark_training_cache_report(tmp_path):
                 .filter("item_idx = 6")
                 .count()
             )
+        # Force a gate only in this synthetic test to exercise export/load/inference.
+        write_json(tmp_path / "test_report.json", {"release_gate": True})
+        export(spark, tmp_path)
+        from books_recommender.serving.runtime import DemoRecommender
+
+        engine = DemoRecommender(tmp_path / "runs/content/serving")
+        result = engine.recommend(
+            {
+                "preferences": {"favorite_books": ["1"]},
+                "history": [],
+                "ratings": [],
+                "feedback": {},
+                "candidates": [],
+            },
+            {"1": "1"},
+            3,
+        )
+        assert result["ranking"] == "experiment_rrf"
+        assert len({r["work_id"] for r in result["books"]}) == len(result["books"])
     finally:
         spark.stop()

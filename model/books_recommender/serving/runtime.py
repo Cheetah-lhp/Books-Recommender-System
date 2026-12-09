@@ -265,6 +265,8 @@ class DemoRecommender:
                 : int(self.manifest["max_history"])
             ]
         )
+        if self.manifest.get("training_policy") == "strong_1to3":
+            seeds = {p: min(3.0, max(1.0, w - 5.0)) if w >= 6 else 1.0 for p, w in seeds.items()}
 
         # Compute empirical history language distribution for implicit preference.
         history_lang_raw: dict[str, float] = {}
@@ -388,14 +390,14 @@ class DemoRecommender:
             if self.neighbors is not None and seeds:
                 profile = np.zeros(len(self.items), dtype=np.float32)
                 for pos, strength in seeds.items():
-                    profile[pos] = min(3.0, max(1.0, strength / 3.0))
+                    profile[pos] = strength
                 neighbor_scores = np.asarray(self.neighbors.T @ profile).ravel()
                 neighbor_scores[~language_allowed] = -np.inf
                 if excluded:
                     neighbor_scores[list(excluded)] = -np.inf
                 neighbors = [
                     int(p)
-                    for p in _topk_indices(neighbor_scores, 1000)
+                    for p in _topk_indices(neighbor_scores, self.content_candidate_count)
                     if np.isfinite(neighbor_scores[p]) and neighbor_scores[p] > 0
                 ]
                 source_rankings["item_item"] = neighbors
