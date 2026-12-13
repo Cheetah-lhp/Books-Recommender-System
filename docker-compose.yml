@@ -78,7 +78,8 @@ services:
       - ML_API_KEY=${ML_API_KEY:-}
       - SESSION_ASSETS_DIR=/app/session_assets
       - ML_RANKER=${ML_RANKER:-rrf}
-      - MODEL_WORKERS=${MODEL_WORKERS:-2}
+      - MODEL_RUN_ID=${MODEL_RUN_ID:-retrain-v2}
+      - MODEL_WORKERS=${MODEL_WORKERS:-1}
       - OMP_NUM_THREADS=1
       - MKL_NUM_THREADS=1
       - OPENBLAS_NUM_THREADS=1
@@ -86,6 +87,7 @@ services:
       - "${RECOMMENDER_PORT:-8001}:8001"
     volumes:
       - ./model/demo_assets:/app/demo_assets:ro
+      - ./model/deployment_assets:/app/deployment_assets:ro
       # produced by `python -m books_recommender.session.export`; absent => session row stays hidden
       - ./model/session_assets:/app/session_assets:ro
       - recommender_artifacts:/app/artifacts
@@ -94,7 +96,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
-      start_period: 60s
+      start_period: 600s
     restart: unless-stopped
 
   frontend:

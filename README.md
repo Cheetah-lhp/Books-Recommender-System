@@ -1,5 +1,7 @@
 # Hệ thống gợi ý sách
 
+[Đặt bundle item–item full và chạy web bằng Docker](model/deployment_assets/README.md).
+
 [Train mới trên Kaggle: hai lượt train/validation và test/export](model/RETRAIN_V2.md).
 
 Quy trình xây dựng mô hình gợi ý sách từ dữ liệu Goodreads (Popularity, ALS,

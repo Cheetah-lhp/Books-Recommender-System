@@ -33,7 +33,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       python -c "import subprocess,sys,tomllib; p=tomllib.load(open('pyproject.toml','rb'))['project']; subprocess.check_call([sys.executable,'-m','pip','install','--extra-index-url','https://download.pytorch.org/whl/cpu',*p['optional-dependencies']['session-serve']])"; \
     fi
 COPY scripts/setup_demo.py ./scripts/setup_demo.py
+COPY scripts/setup_model_bundle.py ./scripts/setup_model_bundle.py
 COPY model/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
 
 ENTRYPOINT ["/entrypoint.sh"]

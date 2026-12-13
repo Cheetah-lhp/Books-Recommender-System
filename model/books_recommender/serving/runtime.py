@@ -165,19 +165,29 @@ class DemoRecommender:
         self.als_candidate_count = int(self.manifest.get("als_candidates", 300))
         self.pop_order = np.argsort(-self.popularity)  # precomputed, not per-request
         if (bundle / "item_neighbors").is_dir():
-            table = ds.dataset(bundle / "item_neighbors", format="parquet").to_table(
-                columns=["item_idx", "neighbor_idx", "similarity"]
-            )
+            table = ds.dataset(bundle / "item_neighbors", format="parquet")
             nr, nc, nv = [], [], []
-            for row in table.to_pylist():
-                a, b = self.positions.get(row["item_idx"]), self.positions.get(row["neighbor_idx"])
-                if a is not None and b is not None:
-                    nr.append(a)
-                    nc.append(b)
-                    nv.append(row["similarity"])
+            for batch in table.to_batches(
+                columns=["item_idx", "neighbor_idx", "similarity"], batch_size=65536
+            ):
+                a = np.fromiter(
+                    (self.positions.get(int(i), -1) for i in batch.column(0).to_numpy()),
+                    dtype=np.int32,
+                )
+                b = np.fromiter(
+                    (self.positions.get(int(i), -1) for i in batch.column(1).to_numpy()),
+                    dtype=np.int32,
+                )
+                keep = (a >= 0) & (b >= 0)
+                nr.append(a[keep])
+                nc.append(b[keep])
+                nv.append(batch.column(2).to_numpy().astype(np.float32)[keep])
             self.neighbors = sparse.csr_matrix(
-                (nv, (nr, nc)), shape=(len(self.items), len(self.items)), dtype=np.float32
+                (np.concatenate(nv), (np.concatenate(nr), np.concatenate(nc))),
+                shape=(len(self.items), len(self.items)),
+                dtype=np.float32,
             )
+            del nr, nc, nv
         self.item_genres: list[list[set[str]]] = [
             [_terms(g) for g in row["genres"]] for row in self.items
         ]
@@ -312,6 +322,8 @@ class DemoRecommender:
 
         content_profile: np.ndarray | None = None
         user_als: np.ndarray | None = None
+        item_only = self.manifest.get("experiment_weights") == {"item_item": 1.0}
+        source_rankings: dict[str, list[int]] = {}
         if seeds:
             seed_positions = np.array(list(seeds))
             weights = np.array(list(seeds.values()), dtype=np.float64)
@@ -322,7 +334,7 @@ class DemoRecommender:
             if norm:
                 content_profile = (profile / norm).astype(np.float32)
             factor_mask = self.has_factor[seed_positions]
-            if factor_mask.any():
+            if factor_mask.any() and not item_only:
                 factors = self.factors[seed_positions[factor_mask]].astype(np.float64)
                 confidence_extra = float(self.manifest["als"]["alpha"]) * weights[factor_mask]
                 reg = float(self.manifest["als"]["reg_param"]) * len(factors)
@@ -348,7 +360,6 @@ class DemoRecommender:
 
         if not candidates:
             pool: set[int] = set()
-            source_rankings: dict[str, list[int]] = {}
             popularity_ranked: list[int] = []
             for p in self.pop_order:
                 pos = int(p)
@@ -360,7 +371,7 @@ class DemoRecommender:
                     break
             source_rankings["popularity"] = popularity_ranked
 
-            if content_profile is not None:
+            if content_profile is not None and not item_only:
                 content_all = np.asarray(self.features @ content_profile).ravel()
                 if excluded:
                     content_all[list(excluded)] = -np.inf
@@ -460,7 +471,12 @@ class DemoRecommender:
         options = self.manifest["hybrid"]
         content_norm = _normalize(content, content > 0)
         pop_norm = _normalize(self.popularity[candidate_positions], np.ones(len(candidates), bool))
-        experiment_rrf = self.ranker == "experiment_rrf" and bool(seeds) and not requested
+        experiment_rrf = (
+            self.ranker == "experiment_rrf"
+            and bool(seeds)
+            and not requested
+            and (not item_only or bool(source_rankings.get("item_item")))
+        )
         use_rrf = experiment_rrf or (
             self.ranker == "rrf" and has_als and content_profile is not None and not requested
         )
@@ -505,6 +521,8 @@ class DemoRecommender:
                         scores[i] += self.browser_boost * language_boost_scale
 
         ranked = sorted(range(len(candidates)), key=lambda i: (-scores[i], candidates[i][0]))
+        if experiment_rrf and item_only:
+            ranked = [i for i in ranked if candidates[i][1] in fused]
         books = []
         namespaces = {ns for _, _, ns in candidates}
         id_namespace = "web" if namespaces == {"web"} else "book_id_csv"

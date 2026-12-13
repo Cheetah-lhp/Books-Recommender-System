@@ -151,6 +151,8 @@ def create_app(
             "status": "ok",
             "run_id": app.state.engine.manifest["run_id"],
             "ranking": getattr(app.state.engine, "ranker", "weighted"),
+            "selected_model": app.state.engine.manifest.get("experiment_weights"),
+            "catalog_items": app.state.engine.manifest.get("items"),
             "rrf_weights_selected_on": (
                 SOURCE_RUN_ID if getattr(app.state.engine, "ranker", "weighted") == "rrf" else None
             ),
