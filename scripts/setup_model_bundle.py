@@ -1,4 +1,4 @@
-"""Install the externally supplied retrain-v2 archive into the artifacts volume."""
+"""Install the externally supplied retrain-v2 bundle (archive or folder) into the volume."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 ARCHIVE = "retrain-v2-serving.tar.gz"
+FOLDER = "retrain-serving/serving"  # already unpacked copy, next to the archive
 RUN_ID = "retrain-v2"
 TABLES = ("items", "aliases", "als_items", "item_neighbors", "work_languages")
 
@@ -36,14 +37,56 @@ def validate_serving(folder: Path):
     return manifest
 
 
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _finish(stage: Path, target: Path, digest: str) -> Path:
+    manifest = validate_serving(stage / "serving")
+    (stage / "manifest.json").write_text(
+        json.dumps(
+            {"run_id": RUN_ID, "status": "serving-ready", "serving": "serving/manifest.json"}
+        ),
+        encoding="utf-8",
+    )
+    (stage / "install.json").write_text(json.dumps({"sha256": digest}), encoding="utf-8")
+    stage.rename(target)
+    print("Installed", RUN_ID, "works", manifest["items"], flush=True)
+    return target
+
+
+def install_folder(root: Path, folder: Path) -> Path:
+    """Same as ``install`` for an unpacked ``serving`` folder; its manifest identifies it."""
+    validate_serving(folder)
+    digest = _sha256(folder / "manifest.json")
+    target = root / "artifacts" / RUN_ID
+    if target.exists():
+        if _sha256(target / "serving/manifest.json") != digest:
+            raise ValueError("Installed retrain-v2 differs from folder; preserve it first")
+        validate_serving(target / "serving")
+        print("Reusing verified bundle", target, flush=True)
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    size = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+    if shutil.disk_usage(target.parent).free < size + 512 * 2**20:
+        raise OSError("Insufficient disk to copy serving bundle")
+    print("Installing bundle from folder", folder, flush=True)
+    with tempfile.TemporaryDirectory(prefix=".bundle-", dir=target.parent) as temporary:
+        stage = Path(temporary) / "stage"
+        shutil.copytree(folder, stage / "serving")
+        return _finish(stage, target, digest)
+
+
 def install(root: Path, archive: Path) -> Path:
     if not archive.is_file():
+        if (archive.parent / FOLDER).is_dir():
+            return install_folder(root, archive.parent / FOLDER)
         raise FileNotFoundError(
-            f"Put {ARCHIVE} in model/deployment_assets/ before starting Docker. "
-            "The model archive is shared separately from Git."
+            f"Put {ARCHIVE} or the {FOLDER}/ folder in model/deployment_assets/ before "
+            "starting Docker. The model files are shared separately from Git."
         )
-    with archive.open("rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    digest = _sha256(archive)
     target = root / "artifacts" / RUN_ID
     receipt = target / "install.json"
     if target.exists():
@@ -87,21 +130,7 @@ def install(root: Path, archive: Path) -> Path:
                     raise ValueError(f"Missing tar content: {key}")
                 with source, output.open("wb") as dest:
                     shutil.copyfileobj(source, dest)
-        manifest = validate_serving(stage / "serving")
-        (stage / "manifest.json").write_text(
-            json.dumps(
-                {
-                    "run_id": RUN_ID,
-                    "status": "serving-ready",
-                    "serving": "serving/manifest.json",
-                }
-            ),
-            encoding="utf-8",
-        )
-        (stage / "install.json").write_text(json.dumps({"sha256": digest}), encoding="utf-8")
-        stage.rename(target)
-    print("Installed", RUN_ID, "works", manifest["items"], flush=True)
-    return target
+        return _finish(stage, target, digest)
 
 
 if __name__ == "__main__":

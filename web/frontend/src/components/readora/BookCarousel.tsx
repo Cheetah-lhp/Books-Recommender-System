@@ -27,6 +27,10 @@ export type BookCarouselProps = {
   activeFilter?: string | undefined;
   onFilterChange?: ((key: string) => void) | undefined;
   className?: string | undefined;
+  /** First N covers load eager/high (Embla page 1 ≈ 5 on lg). */
+  priorityCount?: number | undefined;
+  /** Forwarded to BookCard; false on PDP strips to avoid prefetch starving covers. */
+  enablePrefetch?: boolean | undefined;
 };
 
 export function BookCarousel({
@@ -42,6 +46,8 @@ export function BookCarousel({
   activeFilter,
   onFilterChange,
   className,
+  priorityCount = 0,
+  enablePrefetch = true,
 }: BookCarouselProps) {
   const { t, dir } = useI18n();
   const options = useMemo(
@@ -193,12 +199,16 @@ export function BookCarousel({
       ) : (
         <div ref={emblaRef} className="overflow-hidden">
           <div className="flex gap-4">
-            {books.map((book) => (
+            {books.map((book, index) => (
               <div
                 key={String(book.id)}
                 className="min-w-0 shrink-0 grow-0 basis-[calc((100%-1rem)/2)] sm:basis-[calc((100%-2rem)/3)] md:basis-[calc((100%-3rem)/4)] lg:basis-[calc((100%-4rem)/5)]"
               >
-                <BookCard book={book} />
+                <BookCard
+                  book={book}
+                  priority={index < priorityCount}
+                  enablePrefetch={enablePrefetch}
+                />
               </div>
             ))}
           </div>

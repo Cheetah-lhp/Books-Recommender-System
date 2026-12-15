@@ -61,15 +61,17 @@ class RecommendationRequest(BaseModel):
 
 class SessionEventIn(BaseModel):
     book_id: str = Field(max_length=32)
-    event_type: Literal["weak", "strong"] = "weak"
+    event_type: Literal["weak", "medium", "strong"] = "weak"
+    ts: float | None = Field(default=None, allow_inf_nan=False)  # unix seconds
 
 
 class SessionRequest(BaseModel):
-    """Ordered events of ONE session; ``book_id`` is already in the book_id_csv namespace."""
+    """Ordered events of ONE reader, newest last; ``book_id`` is in the book_id_csv namespace."""
 
     events: list[SessionEventIn] = Field(default_factory=list, max_length=200)
     exclude: BookIds = Field(default_factory=list)
     limit: int = Field(default=40, ge=1, le=100)
+    hist_total: int | None = Field(default=None, ge=0)  # books in the full history
 
 
 class CatalogResolver:
@@ -147,7 +149,10 @@ def create_app(
 
     @app.get("/health")
     def health():
+        session = app.state.session
+        session_info = session.health() if hasattr(session, "health") else {"session_ready": False}
         return {
+            **session_info,
             "status": "ok",
             "run_id": app.state.engine.manifest["run_id"],
             "ranking": getattr(app.state.engine, "ranker", "weighted"),
@@ -216,6 +221,7 @@ def create_app(
             [event.model_dump() for event in request.events],
             limit=request.limit,
             exclude_book_ids=request.exclude,
+            hist_total=request.hist_total,
         )
 
     return app

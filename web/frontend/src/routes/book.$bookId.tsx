@@ -1,7 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import {
-  Barcode,
   Building2,
   Calendar,
   ChevronRight,
@@ -16,27 +15,31 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, Suspense, useEffect, useState } from "react";
 import { toast } from "sonner";
 
+import { AuthorLinks } from "@/components/readora/AuthorLinks";
 import { AppShell } from "@/components/readora/AppShell";
 import { BookCover } from "@/components/readora/BookCard";
 import { BookCarousel, type BookCarouselFilterPill } from "@/components/readora/BookCarousel";
-import { FrequentlyBoughtTogether } from "@/components/readora/FrequentlyBoughtTogether";
 import { Rating, Stars } from "@/components/readora/Rating";
 import { ShelfButton } from "@/components/readora/ShelfButton";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { computeDeterministicBasePrice } from "@/features/books/api";
+import type { Book } from "@/features/books/types";
 import { useAuth } from "@/lib/auth";
 import { authFetch } from "@/lib/auth-api";
 import {
+  amazonRecsQuery,
   bookQuery,
   preferencesQuery,
+  prefetchPdpQueriesDepth2,
   reviewsQuery,
   sampleReviewsQuery,
   similarBooksQuery,
   userBooksQuery,
+  warmRelatedBookDetails,
 } from "@/lib/data";
 import {
   addToCart,
@@ -52,7 +55,25 @@ import {
 } from "@/lib/recommend";
 import { cn } from "@/lib/utils";
 
+/** Run after first paint / idle so page-1 covers beat background PDP warm traffic. */
+function scheduleIdleWork(run: () => void, timeoutMs = 1200): () => void {
+  if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+    const id = window.requestIdleCallback(() => run(), { timeout: timeoutMs });
+    return () => window.cancelIdleCallback(id);
+  }
+  const timer = setTimeout(run, timeoutMs);
+  return () => clearTimeout(timer);
+}
+
 export const Route = createFileRoute("/book/$bookId")({
+  loader: async ({ context, params }) => {
+    const { bookId } = params;
+    const { queryClient } = context;
+    // Start deferred strips without blocking the hero stream.
+    void queryClient.prefetchQuery(amazonRecsQuery(bookId, "similar", 24));
+    void queryClient.prefetchQuery(similarBooksQuery(bookId));
+    await queryClient.ensureQueryData(bookQuery(bookId));
+  },
   head: () => ({
     meta: [
       { title: "Book details — READORA" },
@@ -64,8 +85,148 @@ export const Route = createFileRoute("/book/$bookId")({
   component: BookPage,
 });
 
+function PdpHeroSkeleton() {
+  return (
+    <div className="space-y-4">
+      <div className="h-5 w-48 animate-pulse rounded bg-secondary" />
+      <div className="grid gap-6 lg:grid-cols-[220px_minmax(0,1fr)_330px]">
+        <div className="aspect-[2/3] w-full animate-pulse rounded-2xl bg-secondary" />
+        <div className="surface-card h-80 animate-pulse p-6" />
+        <div className="surface-card h-80 animate-pulse p-6" />
+      </div>
+    </div>
+  );
+}
+
+function PdpRecsSkeleton() {
+  return (
+    <div className="below-fold mt-8 space-y-6">
+      <div className="h-40 animate-pulse rounded-2xl bg-secondary" />
+      <div className="h-52 animate-pulse rounded-2xl bg-secondary" />
+      <div className="h-52 animate-pulse rounded-2xl bg-secondary" />
+    </div>
+  );
+}
+
 function BookPage() {
   const { bookId } = Route.useParams();
+
+  return (
+    <AppShell>
+      <Suspense fallback={<PdpHeroSkeleton />}>
+        <BookDetailBody bookId={bookId} />
+      </Suspense>
+    </AppShell>
+  );
+}
+
+function PdpRecommendationRails({
+  bookId,
+  book,
+  preferredTags,
+}: {
+  bookId: string;
+  book: Book;
+  preferredTags: string[];
+}) {
+  const { t } = useI18n();
+  const qc = useQueryClient();
+  const [alsoBoughtFilter, setAlsoBoughtFilter] = useState("");
+
+  const { data: amazonSimilar } = useSuspenseQuery(amazonRecsQuery(bookId, "", 24));
+  const { data: alsoLikeDefault = [] } = useSuspenseQuery(similarBooksQuery(bookId));
+  const { data: alsoLikePersonalized } = useQuery({
+    ...similarBooksQuery(bookId, preferredTags),
+    enabled: preferredTags.length > 0,
+  });
+  const alsoLike = alsoLikePersonalized ?? alsoLikeDefault;
+
+  const { data: amazonFiltered, isLoading: amazonFilterLoading } = useAmazonRecs(
+    bookId,
+    alsoBoughtFilter,
+    24,
+  );
+  const amazonRecs = alsoBoughtFilter === "" ? amazonSimilar : amazonFiltered;
+  const amazonRecsLoading = alsoBoughtFilter !== "" && amazonFilterLoading;
+
+  useEffect(() => {
+    setAlsoBoughtFilter("");
+  }, [bookId]);
+
+  useEffect(() => {
+    if (!amazonRecs) return;
+    return scheduleIdleWork(() => {
+      warmRelatedBookDetails(
+        qc,
+        [
+          ...(amazonRecs.customers_also_bought?.books ?? []),
+          ...(amazonRecs.related_products ?? []),
+        ],
+        { limit: 8, excludeId: bookId },
+      );
+    });
+  }, [amazonRecs, bookId, qc]);
+
+  useEffect(() => {
+    if (!alsoLike.length) return;
+    return scheduleIdleWork(() => {
+      warmRelatedBookDetails(qc, alsoLike, { limit: 8, excludeId: bookId });
+    });
+  }, [alsoLike, bookId, qc]);
+
+  const alsoBoughtBooks = amazonRecs?.customers_also_bought?.books ?? [];
+  const amazonRelated = amazonRecs?.related_products ?? [];
+  const relatedProducts = amazonRelated.length > 0 ? amazonRelated : alsoLike;
+  const alsoBoughtLoading = amazonRecsLoading && alsoBoughtBooks.length === 0;
+  const relatedLoading =
+    relatedProducts.length === 0 && amazonRecsLoading && alsoLike.length === 0;
+
+  const alsoBoughtPills: BookCarouselFilterPill[] =
+    amazonRecs?.customers_also_bought?.available_filters &&
+    amazonRecs.customers_also_bought.available_filters.length > 0
+      ? amazonRecs.customers_also_bought.available_filters
+      : [
+          ...(book.series_name ? [{ key: "series", label: t("pdp.filterSeries") }] : []),
+          ...(book.author_name
+            ? [
+                {
+                  key: "author",
+                  label: t("pdp.filterByAuthor").replace("{author}", book.author_name),
+                },
+              ]
+            : []),
+          { key: "categories", label: t("categories.title") },
+        ];
+
+  return (
+    <div className="below-fold mt-8 space-y-6">
+      {(alsoBoughtLoading || alsoBoughtBooks.length > 0) && (
+        <BookCarousel
+          title={t("pdp.alsoBought")}
+          books={alsoBoughtBooks}
+          isLoading={alsoBoughtLoading}
+          filterPills={alsoBoughtPills}
+          activeFilter={alsoBoughtFilter || amazonRecs?.customers_also_bought?.filter || ""}
+          onFilterChange={setAlsoBoughtFilter}
+          priorityCount={5}
+          enablePrefetch={false}
+        />
+      )}
+
+      {(relatedLoading || relatedProducts.length > 0) && (
+        <BookCarousel
+          title={t("pdp.relatedProducts")}
+          books={relatedProducts}
+          isLoading={relatedLoading}
+          priorityCount={5}
+          enablePrefetch={false}
+        />
+      )}
+    </div>
+  );
+}
+
+function BookDetailBody({ bookId }: { bookId: string }) {
   const { t } = useI18n();
   const { user } = useAuth();
   const navigate = useNavigate();
@@ -73,7 +234,10 @@ function BookPage() {
 
   useRecordBookView(bookId);
 
-  const { data, isLoading } = useQuery(bookQuery(bookId));
+  const { data } = useSuspenseQuery(bookQuery(bookId));
+  const book = data.book;
+  const categories = data.categories ?? [];
+
   const { data: reviews = [] } = useQuery(reviewsQuery(bookId));
   const { data: sampleReviews = [] } = useQuery(sampleReviewsQuery(bookId));
   const { data: preferences } = useQuery(preferencesQuery(user?.id ?? null));
@@ -81,16 +245,8 @@ function BookPage() {
   const preferredTags = Array.from(
     new Set([...(preferences?.favorite_genres ?? []), ...(recommendationProfile?.genres ?? [])]),
   );
-  const { data: alsoLike = [] } = useQuery(similarBooksQuery(bookId, preferredTags));
   const { data: shelf = [] } = useQuery(userBooksQuery(user?.id ?? null));
   const { data: why } = useWhyThisBook(user?.id ?? null, bookId);
-
-  const [alsoBoughtFilter, setAlsoBoughtFilter] = useState("similar");
-  const { data: amazonRecs, isLoading: amazonRecsLoading } = useAmazonRecs(
-    bookId,
-    alsoBoughtFilter,
-    24,
-  );
 
   const [qty, setQty] = useState(1);
   const [expandedDesc, setExpandedDesc] = useState(false);
@@ -98,14 +254,18 @@ function BookPage() {
   const [rating, setRating] = useState(5);
   const [body, setBody] = useState("");
 
-  const book = data?.book;
-
   useEffect(() => {
     setQty(1);
     setExpandedDesc(false);
     setSelectedStarFilter(null);
-    setAlsoBoughtFilter("similar");
   }, [bookId]);
+
+  // Defer next-hop warming so page-1 covers and strip paint win the network first.
+  useEffect(() => {
+    return scheduleIdleWork(() => {
+      prefetchPdpQueriesDepth2(qc, bookId);
+    });
+  }, [bookId, qc]);
 
   const addToCartMutation = useMutation({
     mutationFn: async () => {
@@ -160,36 +320,18 @@ function BookPage() {
     onError: () => toast.error(user ? "Could not publish" : t("auth.signedOut")),
   });
 
-  if (isLoading) {
-    return (
-      <AppShell>
-        <div className="space-y-4">
-          <div className="h-5 w-48 animate-pulse rounded bg-secondary" />
-          <div className="grid gap-6 lg:grid-cols-[220px_minmax(0,1fr)_330px]">
-            <div className="aspect-[2/3] w-full animate-pulse rounded-2xl bg-secondary" />
-            <div className="surface-card h-80 animate-pulse p-6" />
-            <div className="surface-card h-80 animate-pulse p-6" />
-          </div>
-        </div>
-      </AppShell>
-    );
-  }
-
   if (!book) {
     return (
-      <AppShell>
-        <div className="surface-card p-8 text-center">
-          <h1 className="font-display text-xl font-bold text-foreground">Book not found</h1>
-          <p className="mt-2 text-sm text-muted-foreground">This book is no longer available.</p>
-          <Link to="/discover" className="mt-4 inline-block text-sm font-semibold text-gold">
-            Browse books
-          </Link>
-        </div>
-      </AppShell>
+      <div className="surface-card p-8 text-center">
+        <h1 className="font-display text-xl font-bold text-foreground">Book not found</h1>
+        <p className="mt-2 text-sm text-muted-foreground">This book is no longer available.</p>
+        <Link to="/discover" className="mt-4 inline-block text-sm font-semibold text-gold">
+          Browse books
+        </Link>
+      </div>
     );
   }
 
-  const categories = data?.categories ?? [];
   const shelfStatus = normalizeShelfStatus(shelf.find((s) => s.book_id === book.id)?.status);
 
   const activePrice = computeDeterministicBasePrice(book.id, book.price);
@@ -217,36 +359,10 @@ function BookPage() {
       ? sampleReviews
       : sampleReviews.filter((r) => Math.round(r.rating) === selectedStarFilter);
 
-  const fbtBooks = amazonRecs?.frequently_bought_together?.books ?? [];
-  const alsoViewedBooks = amazonRecs?.customers_also_viewed ?? [];
-  const alsoBoughtBooks = amazonRecs?.customers_also_bought?.books ?? [];
-  const relatedProducts =
-    amazonRecs?.related_products && amazonRecs.related_products.length > 0
-      ? amazonRecs.related_products
-      : alsoLike;
-
-  const alsoBoughtPills: BookCarouselFilterPill[] =
-    amazonRecs?.customers_also_bought?.available_filters &&
-    amazonRecs.customers_also_bought.available_filters.length > 0
-      ? amazonRecs.customers_also_bought.available_filters
-      : [
-          { key: "similar", label: t("pdp.filterSimilar") },
-          ...(book.series_name ? [{ key: "series", label: t("pdp.filterSeries") }] : []),
-          ...(book.author_name
-            ? [
-                {
-                  key: "author",
-                  label: t("pdp.filterByAuthor").replace("{author}", book.author_name),
-                },
-              ]
-            : []),
-          { key: "categories", label: t("categories.title") },
-        ];
-
   const hasLongDesc = Boolean(book.description && book.description.length > 260);
 
   return (
-    <AppShell>
+    <>
       {/* Hierarchical Breadcrumb: Books > Category 1 > Category 2 */}
       <nav
         aria-label="Breadcrumb"
@@ -276,7 +392,7 @@ function BookPage() {
         {/* Left Column: Cover */}
         <div className="space-y-4">
           <div className="surface-card p-3">
-            <BookCover book={book} className="mx-auto aspect-[2/3] w-48 lg:w-full" />
+            <BookCover book={book} priority className="mx-auto aspect-[2/3] w-48 lg:w-full" />
           </div>
         </div>
 
@@ -295,20 +411,17 @@ function BookPage() {
             ) : null}
           </div>
 
-          <h1 className="mt-2 font-display text-2xl font-extrabold leading-tight text-foreground sm:text-3xl">
+          <h1 dir="auto" className="mt-2 font-display text-2xl font-extrabold leading-tight text-foreground sm:text-3xl">
             {book.title}
           </h1>
 
-          {book.author_name ? (
+          {(book.authors?.length ? book.authors : book.author_name ? [book.author_name] : []).length > 0 ? (
             <p className="mt-1 text-sm text-muted-foreground">
               by{" "}
-              <Link
-                to="/author/$authorName"
-                params={{ authorName: book.author_name }}
-                className="font-semibold text-gold hover:underline"
-              >
-                {book.author_name}
-              </Link>
+              <AuthorLinks
+                authors={book.authors?.length ? book.authors : [book.author_name!]}
+                linkClassName="font-semibold text-gold hover:underline"
+              />
             </p>
           ) : null}
 
@@ -344,6 +457,7 @@ function BookPage() {
               {t("book.about")}
             </h2>
             <p
+              dir="auto"
               className={cn(
                 "whitespace-pre-line text-sm leading-relaxed text-muted-foreground",
                 !expandedDesc && "line-clamp-5",
@@ -370,7 +484,7 @@ function BookPage() {
           ) : null}
 
           {/* Spec Icon Bar */}
-          <div className="mt-6 grid grid-cols-2 gap-3 border-t border-border pt-5 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="mt-6 grid grid-cols-2 gap-3 border-t border-border pt-5 sm:grid-cols-4">
             <div className="rounded-xl border border-border bg-background/60 p-3 text-center">
               <FileText className="mx-auto h-4 w-4 text-gold" />
               <p className="mt-1.5 text-[11px] text-muted-foreground">{t("pdp.printLength")}</p>
@@ -386,24 +500,20 @@ function BookPage() {
               </p>
             </div>
             <div className="rounded-xl border border-border bg-background/60 p-3 text-center">
-              <Calendar className="mx-auto h-4 w-4 text-gold" />
-              <p className="mt-1.5 text-[11px] text-muted-foreground">{t("book.published")}</p>
-              <p className="mt-0.5 text-xs font-bold text-foreground">
-                {book.published_year != null ? String(book.published_year) : "—"}
-              </p>
-            </div>
-            <div className="rounded-xl border border-border bg-background/60 p-3 text-center">
               <Building2 className="mx-auto h-4 w-4 text-gold" />
               <p className="mt-1.5 text-[11px] text-muted-foreground">{t("pdp.publisher")}</p>
               <p className="mt-0.5 truncate text-xs font-bold text-foreground" title={book.publisher ?? undefined}>
                 {book.publisher ?? "—"}
               </p>
             </div>
-            <div className="col-span-2 rounded-xl border border-border bg-background/60 p-3 text-center sm:col-span-1">
-              <Barcode className="mx-auto h-4 w-4 text-gold" />
-              <p className="mt-1.5 text-[11px] text-muted-foreground">{t("pdp.isbn")}</p>
-              <p className="mt-0.5 truncate text-xs font-bold text-foreground" dir="ltr">
-                {book.isbn ?? book.isbn13 ?? "—"}
+            <div className="rounded-xl border border-border bg-background/60 p-3 text-center">
+              <Calendar className="mx-auto h-4 w-4 text-gold" />
+              <p className="mt-1.5 text-[11px] text-muted-foreground">{t("pdp.publicationYear")}</p>
+              <p className="mt-0.5 text-xs font-bold text-foreground">
+                {/* The catalog holds junk years (e.g. 65535); show them as unknown. */}
+                {book.published_year != null && book.published_year <= new Date().getFullYear() + 1
+                  ? book.published_year
+                  : "—"}
               </p>
             </div>
           </div>
@@ -505,47 +615,12 @@ function BookPage() {
         </aside>
       </div>
 
-      {/* 4 Recommendation Layers */}
-      <div className="mt-8 space-y-6">
-        {/* Layer 1: Frequently Bought Together */}
-        <FrequentlyBoughtTogether
-          currentBook={book}
-          recommendedBooks={fbtBooks}
-        />
-
-        {/* Layer 2: Customers also viewed */}
-        {(amazonRecsLoading || alsoViewedBooks.length > 0) && (
-          <BookCarousel
-            title={t("pdp.alsoViewed")}
-            books={alsoViewedBooks}
-            isLoading={amazonRecsLoading}
-          />
-        )}
-
-        {/* Layer 3: Customers also bought/read with filter pills */}
-        {(amazonRecsLoading || alsoBoughtBooks.length > 0) && (
-          <BookCarousel
-            title={t("pdp.alsoBought")}
-            books={alsoBoughtBooks}
-            isLoading={amazonRecsLoading}
-            filterPills={alsoBoughtPills}
-            activeFilter={alsoBoughtFilter}
-            onFilterChange={setAlsoBoughtFilter}
-          />
-        )}
-
-        {/* Layer 4: Products related */}
-        {(amazonRecsLoading || relatedProducts.length > 0) && (
-          <BookCarousel
-            title={t("pdp.relatedProducts")}
-            books={relatedProducts}
-            isLoading={amazonRecsLoading}
-          />
-        )}
-      </div>
+      <Suspense fallback={<PdpRecsSkeleton />}>
+        <PdpRecommendationRails bookId={bookId} book={book} preferredTags={preferredTags} />
+      </Suspense>
 
       {/* Reviews Section with clickable 5->1 star filter */}
-      <section id="reviews" className="surface-card mt-8 p-5 sm:p-6">
+      <section id="reviews" className="below-fold surface-card mt-8 p-5 sm:p-6">
         <h2 className="mb-4 font-display text-xl font-bold text-foreground sm:text-2xl">
           {t("book.ratings")}
         </h2>
@@ -625,6 +700,7 @@ function BookPage() {
             <span className="ms-2 text-xs text-muted-foreground">{rating}/5</span>
           </div>
           <Textarea
+            dir="auto"
             value={body}
             onChange={(e) => setBody(e.target.value)}
             placeholder={t("book.writeReview")}
@@ -649,7 +725,7 @@ function BookPage() {
                   {new Date(r.created_at).toLocaleDateString()}
                 </span>
               </div>
-              {r.body ? <p className="mt-1 text-sm text-muted-foreground">{r.body}</p> : null}
+              {r.body ? <p dir="auto" className="mt-1 text-sm text-muted-foreground">{r.body}</p> : null}
             </div>
           ))}
         </div>
@@ -670,7 +746,7 @@ function BookPage() {
                     ) : null}
                   </div>
                   {r.review_text ? (
-                    <p className="mt-1 whitespace-pre-line text-sm text-muted-foreground">{r.review_text}</p>
+                    <p dir="auto" className="mt-1 whitespace-pre-line text-sm text-muted-foreground">{r.review_text}</p>
                   ) : null}
                 </article>
               ))}
@@ -678,6 +754,6 @@ function BookPage() {
           </div>
         ) : null}
       </section>
-    </AppShell>
+    </>
   );
 }

@@ -532,6 +532,7 @@ def _hydrate_full_books(cur, db_type: str, rows: List[Any]) -> List[Dict[str, An
         for _, nm in links:
             if nm not in names:
                 names.append(nm)
+        b["authors"] = names
         b["author_name"] = ", ".join(names) if names else "Unknown Author"
 
         g_entries = sorted(raw_genres.get(bid_int, []), key=lambda x: x[0], reverse=True)
@@ -636,10 +637,17 @@ def get_books_paginated(
         where_clauses.append(lang_clause)
         params.extend(lang_params)
 
+    if sort == "bayesian":
+        # Chi xep hang sach co du luot danh gia; quet ca 1,3 trieu dong se qua thoi gian doc DB.
+        where_clauses.append("ratings_count >= 500")
     where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
     sort_map = {
         "rating": "rating DESC, ratings_count DESC",
+        "bayesian": (
+            f"(ratings_count * rating + {TOP_RATED_MIN_VOTES * TOP_RATED_PRIOR_MEAN}) "
+            f"/ (ratings_count + {TOP_RATED_MIN_VOTES}) DESC, ratings_count DESC"
+        ),
         "ratings_count": "ratings_count DESC",
         "bestsellers": "ratings_count DESC, rating DESC",
         "trending": "trending_rank IS NULL, trending_rank ASC, rating DESC",
@@ -743,11 +751,38 @@ def _get_books_paginated_full(
             where_clauses.append(format_clause)
             params.extend(format_params)
 
-        lang_clause, lang_params = _build_language_where(language, "b.language_code")
-        if lang_clause:
-            where_clauses.append(lang_clause)
-            params.extend(lang_params)
+        lang_capped = False
+        lang_dense = False
+        bayes_lang = None  # (clause, params) applied after the top-N Bayesian pool is picked
+        norm_langs = normalize_language_list(language)
+        if sort == "bayesian" and norm_langs and db_type == "mysql":
+            # Ordering by the Bayesian expression already needs the pool of well-rated books;
+            # filtering language_code (unindexed, needs a row lookup per book) before ranking
+            # makes MySQL read too much. Rank first, then filter the pool by language.
+            bayes_lang = _build_language_where(norm_langs, "b.language_code")
+        elif norm_langs and "en" not in norm_langs and db_type == "mysql":
+            # language_code has no index, so a rare-language filter (e.g. Arabic, ~0.1% of rows)
+            # scans all 1.3M books and exceeds the 5s cloud read timeout. Look only inside the
+            # most-rated books, which idx_books_ratings_avg walks in index order (~0.8s).
+            # English matches almost every row, so it keeps the plain filter below.
+            inner_clause, inner_params = _build_language_where(norm_langs, "x.language_code")
+            where_clauses.append(
+                "b.book_id IN (SELECT x.book_id FROM (SELECT book_id, language_code "
+                f"FROM books FORCE INDEX (idx_books_ratings_avg) ORDER BY ratings_count DESC LIMIT {_LANGUAGE_SCAN_CAP}) x "
+                f"WHERE {inner_clause})"
+            )
+            params.extend(inner_params)
+            lang_capped = True
+        else:
+            lang_clause, lang_params = _build_language_where(language, "b.language_code")
+            if lang_clause:
+                where_clauses.append(lang_clause)
+                params.extend(lang_params)
+                lang_dense = True  # English-like filter: matches most rows, exact COUNT(*) times out
 
+        if sort == "bayesian":
+            # Chi xep hang sach co du luot danh gia; quet ca 1,3 trieu dong se qua thoi gian doc DB.
+            where_clauses.append("b.ratings_count >= 500")
         where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
         sort_map = {
@@ -756,10 +791,17 @@ def _get_books_paginated_full(
             "bestsellers": ("b.ratings_count DESC, b.average_rating DESC, b.book_id ASC", "idx_books_ratings_avg"),
             "trending": ("b.ratings_count DESC, b.average_rating DESC, b.book_id ASC", "idx_books_ratings_avg"),
             "title": ("b.title ASC, b.book_id ASC", ""),
+            "bayesian": (
+                f"(b.ratings_count * b.average_rating + {TOP_RATED_MIN_VOTES * TOP_RATED_PRIOR_MEAN}) "
+                f"/ (b.ratings_count + {TOP_RATED_MIN_VOTES}) DESC, b.ratings_count DESC, b.book_id ASC",
+                "",
+            ),
             "published_year": ("b.publication_year DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_pub_year"),
             "new_releases": ("b.publication_year DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_pub_year"),
         }
         order_sql, preferred_idx = sort_map.get(sort, ("b.average_rating DESC, b.ratings_count DESC, b.book_id ASC", "idx_books_avg_ratings"))
+        if lang_capped:
+            preferred_idx = ""  # forcing a rating index would walk the whole table and probe the subquery
 
         key = _conn_cache_key(conn, db_type)
         only_category = bool(
@@ -789,6 +831,12 @@ def _get_books_paginated_full(
                     total = max(limit + offset, limit)
                 with _TTL_CACHE_LOCK:
                     _GENRE_FILTER_COUNT_CACHE[g_cache_key] = (time.monotonic(), total)
+        elif bayes_lang is not None:
+            total = -1  # exact count would need the language filter over the whole catalog
+        elif lang_dense and db_type == "mysql" and not (q or category or min_rating is not None or format_clause):
+            # COUNT(*) with LOWER(TRIM(language_code)) over 1.3M rows exceeds the read timeout;
+            # derive the total from the fetched page (set after the SELECT) like free-text search.
+            total = -1
         elif q and db_type == "mysql" and not _has_fulltext(conn, db_type, "books", "title"):
             # Free-text LIKE count over 1.3M rows exceeds the read timeout; derive an
             # approximate total from the fetched page instead (set after the SELECT).
@@ -808,16 +856,43 @@ def _get_books_paginated_full(
         from_clause = f"FROM books b FORCE INDEX ({preferred_idx})" if use_force_idx else "FROM books b"
         select_head = _LIGHT_BOOK_SELECT.replace("FROM books b", from_clause)
 
-        query_sql = _prepare_sql(
-            f"""
-            {select_head}
-            {where_sql}
-            ORDER BY {order_sql}
-            LIMIT %s OFFSET %s
-            """,
-            db_type,
-        )
-        cur.execute(query_sql, [*params, limit, offset])
+        exec_params = [*params, limit, offset]
+        if sort == "bayesian":
+            # Two-step: pick the page's book ids with the ORDER BY expression on a narrow
+            # subquery, then join the full columns. A single query with the joins plus
+            # the expression ordering makes MySQL scan too much and hit the read timeout.
+            if bayes_lang is not None:
+                pool = f"(SELECT b.book_id FROM books b {where_sql} ORDER BY {order_sql} LIMIT {_BAYES_LANGUAGE_POOL}) p"
+                query_sql = _prepare_sql(
+                    f"""
+                    {select_head.replace("FROM books b", f"FROM {pool} JOIN books b ON b.book_id = p.book_id")}
+                    WHERE {bayes_lang[0]}
+                    ORDER BY {order_sql}
+                    LIMIT %s OFFSET %s
+                    """,
+                    db_type,
+                )
+                exec_params = [*params, *bayes_lang[1], limit, offset]
+            else:
+                paged = f"(SELECT b.book_id FROM books b {where_sql} ORDER BY {order_sql} LIMIT %s OFFSET %s) p"
+                query_sql = _prepare_sql(
+                    f"""
+                    {select_head.replace("FROM books b", f"FROM {paged} JOIN books b ON b.book_id = p.book_id")}
+                    ORDER BY {order_sql}
+                    """,
+                    db_type,
+                )
+        else:
+            query_sql = _prepare_sql(
+                f"""
+                {select_head}
+                {where_sql}
+                ORDER BY {order_sql}
+                LIMIT %s OFFSET %s
+                """,
+                db_type,
+            )
+        cur.execute(query_sql, exec_params)
         rows = _hydrate_full_books(cur, db_type, cur.fetchall())
         if total < 0:
             total = offset + len(rows) + (1 if len(rows) >= limit else 0)
@@ -854,29 +929,51 @@ def get_trending_books(conn, db_type: str, limit: int) -> List[Dict[str, Any]]:
         return [_normalize_row(r) for r in cur.fetchall()]
 
 
+# How many of the most-rated books a rare-language filter searches (see _get_books_paginated_full).
+_LANGUAGE_SCAN_CAP = 100_000
+# For sort=bayesian + language: language is filtered inside this many top-ranked candidates.
+_BAYES_LANGUAGE_POOL = 30_000
+
+# C (Wikipedia): so luot danh gia gia dinh, cung la nguong toi thieu de duoc xep hang.
+# Voi 1.3M sach, m=5000 con ~21k ung vien (nhanh, dung index); m=1000 cham gioi han doc 5s.
+TOP_RATED_MIN_VOTES = 5000
+# m (Wikipedia): diem trung binh tien nghiem = diem trung binh toan catalog, do duoc ~4.00.
+TOP_RATED_PRIOR_MEAN = 4.0
+
+
 def get_top_rated_books(conn, db_type: str, limit: int) -> List[Dict[str, Any]]:
-    # Lay danh sach sach co danh gia cao
+    # Diem trung binh Bayes (Wikipedia): x = (C*m + n*R) / (C + n).
+    # m = diem trung binh tiem nghiem (TOP_RATED_PRIOR_MEAN), C = so luot gia (TOP_RATED_MIN_VOTES),
+    # n = so luot that, R = diem that. Sach it luot bi keo ve m; sach nhieu luot giu gan R.
     is_full = _is_full_schema(conn, db_type)
     with _cursor(conn) as cur:
         if is_full:
-            sql = _prepare_sql(
-                f"""
-                {_FULL_BOOK_SELECT}
-                WHERE b.ratings_count >= 50
-                ORDER BY b.average_rating DESC, b.ratings_count DESC
-                LIMIT %s
-                """,
-                db_type,
-            )
-            cur.execute(sql, [limit])
-            return _hydrate_full_books(cur, db_type, cur.fetchall())
+            # Catalog nho (du lieu mau) co the khong du sach dat nguong: ha nguong xuong 50.
+            for min_votes in (TOP_RATED_MIN_VOTES, 50):
+                sql = _prepare_sql(
+                    f"""
+                    {_FULL_BOOK_SELECT}
+                    WHERE b.ratings_count >= {min_votes}
+                    ORDER BY (b.ratings_count * b.average_rating + {min_votes * TOP_RATED_PRIOR_MEAN})
+                             / (b.ratings_count + {min_votes}) DESC, b.ratings_count DESC
+                    LIMIT %s
+                    """,
+                    db_type,
+                )
+                cur.execute(sql, [limit])
+                rows = cur.fetchall()
+                if len(rows) >= limit:
+                    break
+            return _hydrate_full_books(cur, db_type, rows)
 
+        # Du lieu mau rat nho nen nguong luot danh gia thap hon.
         sql = _prepare_sql(
             f"""
             SELECT {_LEGACY_BOOK_COLUMNS}
             FROM books
             WHERE ratings_count >= 50
-            ORDER BY rating DESC, ratings_count DESC
+            ORDER BY (ratings_count * rating + {50 * TOP_RATED_PRIOR_MEAN}) / (ratings_count + 50) DESC,
+                     ratings_count DESC
             LIMIT %s
             """,
             db_type,

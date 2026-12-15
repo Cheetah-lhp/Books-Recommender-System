@@ -53,3 +53,18 @@ def test_rejects_unsafe_or_wrong_bundle_without_install(tmp_path, unsafe, run_id
 def test_missing_bundle_message(tmp_path):
     with pytest.raises(FileNotFoundError, match="deployment_assets"):
         install(tmp_path, Path(tmp_path / "missing.tar.gz"))
+
+
+def test_installs_unpacked_folder_when_archive_is_absent(tmp_path):
+    folder = tmp_path / "retrain-serving" / "serving"
+    with tarfile.open(archive_at(tmp_path / "."), "r:gz") as tar:
+        tar.extractall(tmp_path / "retrain-serving", filter="data")
+    (tmp_path / "bundle.tar.gz").unlink()
+    missing = tmp_path / "retrain-v2-serving.tar.gz"
+    target = install(tmp_path, missing)
+    assert install(tmp_path, missing) == target
+    assert json.loads((target / "serving/manifest.json").read_text())["items"] == 10
+    manifest = json.loads((folder / "manifest.json").read_text())
+    (folder / "manifest.json").write_text(json.dumps({**manifest, "items": 11}))
+    with pytest.raises(ValueError, match="differs"):
+        install(tmp_path, missing)

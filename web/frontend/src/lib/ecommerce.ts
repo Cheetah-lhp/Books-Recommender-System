@@ -5,6 +5,7 @@ import {
 } from "@/features/books/api";
 import type { Book, BookFormatName } from "@/features/books/types";
 import { authFetch } from "@/lib/auth-api";
+import { getOrCreateSessionId, recordMediumEvent } from "@/lib/recommend";
 
 export type CartItem = {
   id: string;
@@ -207,6 +208,7 @@ export async function addToCart(
     });
   }
   saveLocalCart(items, userId);
+  recordMediumEvent(bookId);
 }
 
 export async function updateCartQuantity(
@@ -307,9 +309,12 @@ export async function toggleWishlist(userId: string | null, bookId: string): Pro
       await authFetch(`/api/wishlist/${encodeURIComponent(bookId)}`, { method: "DELETE" });
       return false;
     }
+    const sessionId = getOrCreateSessionId();
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (sessionId) headers["X-Session-ID"] = sessionId;
     await authFetch("/api/wishlist", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers,
       body: JSON.stringify({ book_id: bookId }),
     });
     return true;
@@ -324,6 +329,7 @@ export async function toggleWishlist(userId: string | null, bookId: string): Pro
   }
   ids.push(strId);
   saveLocalWishlist(ids);
+  recordMediumEvent(bookId);
   return true;
 }
 

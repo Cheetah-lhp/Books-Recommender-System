@@ -5,7 +5,7 @@ import pytest
 
 import app.services.session_recommender as sess_svc
 from app.core.config import settings
-from app.db.models import SessionEvent
+from app.db.models import Review, SessionEvent
 from tests.test_amazon_recommender import api_env  # noqa: F401  (shared fixture)
 
 
@@ -108,6 +108,8 @@ def test_session_endpoint_maps_ids_and_hydrates(session_env, monkeypatch):
     assert "1" not in ids and "2" not in ids
     assert body["books"][0]["why"] == "Readers continued here"
     assert body["meta"]["sequence_length"] == 2
+    assert captured["hist_total"] == 2
+    assert captured["events"][0]["ts"] <= captured["events"][1]["ts"]
 
 
 def test_session_endpoint_degrades_to_empty_when_model_down(session_env, monkeypatch):
@@ -132,4 +134,42 @@ def test_strong_event_logged_on_order(session_env):
     db = _db(session_env)
     rows = db.query(SessionEvent).filter(SessionEvent.event_type == "strong").all()
     assert [(x.user_id, x.book_id) for x in rows] == [("user-1", "4")]
+    db.close()
+
+
+def test_medium_and_review_events_logged(session_env):
+    client = session_env["client"]
+    headers = {"Authorization": f"Bearer {session_env['token1']}", "X-Session-ID": "g4"}
+
+    r = client.post("/api/recommendations/events/medium", json={"book_id": "2"}, headers={"X-Session-ID": "g4"})
+    assert r.status_code == 200 and r.json()["recorded"] is True
+
+    r = client.post("/api/wishlist", json={"book_id": "3"}, headers=headers)
+    assert r.status_code == 201
+
+    for bid, stars in (("5", 5), ("6", 4), ("7", 3), ("8", 2)):
+        rr = client.post("/api/reviews", json={"book_id": bid, "rating": stars, "body": "ok"}, headers=headers)
+        assert rr.status_code == 200
+
+    db = _db(session_env)
+    got = [(x.book_id, x.event_type) for x in db.query(SessionEvent).filter(SessionEvent.session_id == "g4").all()]
+    assert got == [("2", "medium"), ("3", "medium"), ("5", "strong"), ("6", "medium"), ("7", "weak")]
+    db.close()
+
+
+def test_load_sequence_keeps_first_occurrence_merges_reviews_and_counts_history(session_env):
+    db = _db(session_env)
+    old = NOW - timedelta(hours=settings.SESSION_GAP_HOURS * 3)
+    sess_svc.append_event(db, "user-1", "s9", 8, "weak", now=old)
+    for minutes, book_id in ((50, 1), (40, 2), (30, 1)):
+        sess_svc.append_event(db, "user-1", "s9", book_id, "weak", now=NOW - timedelta(minutes=minutes))
+    db.add(Review(user_id="user-1", book_id="3", rating=5, created_at=NOW - timedelta(minutes=45)))
+    db.commit()
+    seq = sess_svc.load_sequence(db, "user-1", "s9", now=NOW)
+    assert [e["book_id"] for e in seq] == ["1", "3", "2"]
+    assert seq[1]["event_type"] == "strong"
+    assert seq[0]["ts"] == (NOW - timedelta(minutes=50)).timestamp()
+    # books 1, 2, 3 and the older 8; guests only see their own session events
+    assert sess_svc.history_size(db, "user-1", "s9") == 4
+    assert sess_svc.history_size(db, None, "s9") == 3
     db.close()

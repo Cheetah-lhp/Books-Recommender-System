@@ -8,7 +8,7 @@ import { BookCarousel } from "@/components/readora/BookCarousel";
 import { NextInSession } from "@/components/readora/NextInSession";
 import { Rating } from "@/components/readora/Rating";
 import { Button } from "@/components/ui/button";
-import { bestsellersQuery, newReleasesQuery } from "@/features/books/queries";
+import { topRatedQuery } from "@/features/books/queries";
 import { useAuth } from "@/lib/auth";
 import { READORA_CATEGORY_DEFS } from "@/lib/categories";
 import { useI18n } from "@/lib/i18n";
@@ -43,12 +43,7 @@ function Index() {
 
   const { data: profile } = useRecommendationProfile(user?.id ?? null);
   const { data: browsingHistory } = useBrowsingHistory(12);
-  const { data: newReleases = [], isLoading: newReleasesLoading } = useQuery(
-    newReleasesQuery(15, "all"),
-  );
-  const { data: bestsellers = [], isLoading: bestsellersLoading } = useQuery(
-    bestsellersQuery(15, "all"),
-  );
+  const { data: topRated = [], isLoading: topRatedLoading } = useQuery(topRatedQuery);
   const { data: popularAuthors = [], isLoading: authorsLoading } = usePopularAuthors(10);
 
   const hasGenres = Boolean(profile?.genres?.length);
@@ -109,38 +104,29 @@ function Index() {
       {/* Session hybrid (Co-visitation + SASRec); hidden until the session has >= 1 event */}
       <NextInSession className="mt-6" />
 
-      {/* Keep Browsing & Inspired by browsing history (auto-shown when >= 1 viewed book) */}
-      {keepBrowsing.length > 0 ? (
-        <div className="mt-6">
-          <BookCarousel title={t("store.keepBrowsing")} books={keepBrowsing} />
-        </div>
-      ) : null}
-
+      {/* Inspired by browsing history */}
       {inspiredByHistory.length > 0 ? (
         <div className="mt-8">
           <BookCarousel title={t("store.inspiredByHistory")} books={inspiredByHistory} />
         </div>
       ) : null}
 
-      {/* What everyone's reading — New releases */}
-      <div className="mt-8">
-        <BookCarousel
-          title={t("store.newReleases")}
-          books={newReleases}
-          isLoading={newReleasesLoading}
-          seeMoreTo="/discover"
-        />
-      </div>
-
-      {/* Best sellers */}
+      {/* Top rated (weighted rating) */}
       <div className="mt-8">
         <BookCarousel
           title={t("store.bestSellers")}
-          books={bestsellers}
-          isLoading={bestsellersLoading}
+          books={topRated}
+          isLoading={topRatedLoading}
           seeMoreTo="/top-rated"
         />
       </div>
+
+      {/* Keep Browsing (auto-shown when >= 1 viewed book) */}
+      {keepBrowsing.length > 0 ? (
+        <div className="mt-8">
+          <BookCarousel title={t("store.keepBrowsing")} books={keepBrowsing} />
+        </div>
+      ) : null}
 
       {/* Popular authors & series */}
       <section className="mt-10">

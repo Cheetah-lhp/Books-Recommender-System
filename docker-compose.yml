@@ -41,7 +41,7 @@ services:
       - ML_API_KEY=${ML_API_KEY:-}
       - ML_RECOMMEND_TIMEOUT_SECONDS=${ML_RECOMMEND_TIMEOUT_SECONDS:-3}
       # must equal the model bundle's session_gap_hours (see model/session_assets/manifest.json)
-      - SESSION_GAP_HOURS=${SESSION_GAP_HOURS:-168}
+      - SESSION_GAP_HOURS=${SESSION_GAP_HOURS:-720}
       - ML_SESSION_TIMEOUT_SECONDS=${ML_SESSION_TIMEOUT_SECONDS:-2.5}
       - COVER_FALLBACK_ENABLED=${COVER_FALLBACK_ENABLED:-true}
       - COVER_FETCH_TIMEOUT_SECONDS=${COVER_FETCH_TIMEOUT_SECONDS:-5}
@@ -88,7 +88,7 @@ services:
     volumes:
       - ./model/demo_assets:/app/demo_assets:ro
       - ./model/deployment_assets:/app/deployment_assets:ro
-      # produced by `python -m books_recommender.session.export`; absent => session row stays hidden
+      # produced by `python -m books_recommender.session_hybrid.export`; absent => session row stays hidden
       - ./model/session_assets:/app/session_assets:ro
       - recommender_artifacts:/app/artifacts
     healthcheck:

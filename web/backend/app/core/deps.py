@@ -2,12 +2,13 @@ import threading
 import time
 from typing import Annotated, Optional
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from app.core.languages import normalize_language_list, parse_accept_language
 from app.core.security import decode_token
-from app.db.models import User
+from app.db.models import RecommendationProfile, User
 from app.db.session import get_db
 
 bearer = HTTPBearer(auto_error=False)
@@ -63,3 +64,19 @@ def get_optional_user(
     if not payload or payload.get("type") != "access" or not payload.get("sub"):
         return None
     return _resolve_user(db, payload["sub"])
+
+
+def reject_stale_token(request: Request, user: Optional[User]) -> None:
+    """An expired token must not silently downgrade to guest: 401 lets the client refresh it."""
+    if user is None and request.headers.get("authorization"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+
+
+def viewer_languages(request: Request, db: Session, user: Optional[User]) -> list[str]:
+    """Saved reading languages of the signed-in user, else the browser's languages."""
+    if user is not None:
+        profile = db.get(RecommendationProfile, user.id)
+        saved = normalize_language_list(profile.preferred_languages if profile else None)
+        if saved:
+            return saved
+    return parse_accept_language(request.headers.get("accept-language"))[:5]

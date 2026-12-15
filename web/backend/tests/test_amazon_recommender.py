@@ -553,27 +553,17 @@ def test_amazon_recs_layers_and_filter_pills(api_env):
     )
     assert r_order.status_code == 201
 
-    # Record co-views in the same session for book 1 and book 6 -> customers_also_viewed
-    sess = {"X-Session-ID": "coview-sess-1"}
-    client.post("/api/recommendations/events/view", json={"book_id": "1"}, headers=sess)
-    client.post("/api/recommendations/events/view", json={"book_id": "6"}, headers=sess)
-
-    # Check all 4 filter pills on /api/books/1/amazon-recs
-    for fkey in ("similar", "series", "author", "categories"):
+    # Check the also-bought filter tabs on /api/books/1/amazon-recs
+    for fkey in ("series", "author", "categories"):
         r = client.get(f"/api/books/1/amazon-recs?also_bought_filter={fkey}&limit=12")
         assert r.status_code == 200
         body = r.json()
         assert body["customers_also_bought"]["filter"] == fkey
         avail_keys = {f["key"] for f in body["customers_also_bought"]["available_filters"]}
-        assert len(avail_keys) >= 4
-        assert {"similar", "series", "author", "categories"}.issubset(avail_keys)
-
-        fbt_ids = [b["id"] for b in body["frequently_bought_together"]["books"]]
-        assert 5 in fbt_ids
-        assert body["frequently_bought_together"]["total_price"] > 0
-
-        viewed_ids = [b["id"] for b in body["customers_also_viewed"]]
-        assert 6 in viewed_ids
+        assert {"series", "author", "categories"}.issubset(avail_keys)
+        assert "similar" not in avail_keys
+        assert "frequently_bought_together" not in body
+        assert "customers_also_viewed" not in body
 
         bought_ids = [b["id"] for b in body["customers_also_bought"]["books"]]
         assert 1 not in bought_ids
@@ -588,55 +578,6 @@ def test_amazon_recs_layers_and_filter_pills(api_env):
 def _work_key(title: str) -> str:
     """Test helper: alphanumeric-only casefold title (matches production work key)."""
     return "".join(ch for ch in str(title).casefold() if ch.isalnum())
-
-
-def test_also_bought_similar_collapses_same_work_editions(api_env):
-    """Same-title editions must not fill the Similar carousel."""
-    client: TestClient = api_env["client"]
-
-    r = client.get("/api/books/10/amazon-recs?also_bought_filter=similar&limit=12")
-    assert r.status_code == 200
-    books = r.json()["customers_also_bought"]["books"]
-    assert books, "expected similar recommendations for book 10"
-
-    ids = [b["id"] for b in books]
-    assert 10 not in ids
-
-    from collections import Counter
-
-    work_keys = [_work_key(b["title"]) for b in books]
-    counts = Counter(work_keys)
-    seed_key = _work_key("To Kill a Mockingbird")
-    assert counts[seed_key] == 0, (
-        "seed work editions must be excluded from similar also-bought"
-    )
-    assert max(counts.values()) == 1, f"duplicate works in also-bought: {counts}"
-
-    # Distinct related titles should still surface (sequel / same-category).
-    titles = {b["title"] for b in books}
-    assert "Go Set a Watchman" in titles or "1984" in titles
-
-    # Similar carousel must not be dominated by the seed author (editions/translations).
-    seed_author = "Harper Lee"
-    same_author = sum(
-        1
-        for b in books
-        if seed_author.casefold() in str(b.get("author_name") or "").casefold()
-    )
-    assert same_author <= 1, f"too many seed-author rows in similar: {same_author}"
-    assert any(
-        seed_author.casefold() not in str(b.get("author_name") or "").casefold()
-        for b in books
-    ), "expected at least one different-author recommendation"
-
-    primary_authors = [
-        str(b.get("author_name") or "").split(",")[0].strip().casefold()
-        for b in books
-        if str(b.get("author_name") or "").strip()
-    ]
-    author_counts = Counter(primary_authors)
-    assert author_counts, "expected authors on similar recommendations"
-    assert max(author_counts.values()) == 1, f"author flood in similar: {author_counts}"
 
 
 def test_orders_crud_and_isolation(api_env):

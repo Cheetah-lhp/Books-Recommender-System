@@ -8,6 +8,7 @@ export type BookFormatFilter = "all" | "print" | "ebook" | "audiobook";
 
 export type BookSortOption =
   | "rating"
+  | "bayesian"
   | "ratings_count"
   | "trending"
   | "title"
@@ -27,6 +28,7 @@ export type Book = {
   id: string;
   title: string;
   author_name: string;
+  authors?: string[];
   description: string | null;
   cover_url: string | null;
   isbn: string | null;
@@ -86,11 +88,6 @@ export type AmazonRecFilterOption = {
 };
 
 export type AmazonRecsResponse = {
-  frequently_bought_together: {
-    books: Book[];
-    total_price: number;
-  };
-  customers_also_viewed: Book[];
   customers_also_bought: {
     filter: string;
     available_filters: AmazonRecFilterOption[];

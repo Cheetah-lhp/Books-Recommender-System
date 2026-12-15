@@ -1,11 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate, useRouterState } from "@tanstack/react-router";
 import { UserCheck } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
+import { AuthorLinks } from "@/components/readora/AuthorLinks";
 import { AppShell } from "@/components/readora/AppShell";
 import { BookCard, BookCover } from "@/components/readora/BookCard";
 import { Rating } from "@/components/readora/Rating";
+import { splitAuthorNames } from "@/features/books/authors";
 import { authorBooksSortedQuery } from "@/features/books/queries";
 import type { BookSortOption } from "@/features/books/types";
 import { useI18n } from "@/lib/i18n";
@@ -30,10 +32,34 @@ function AuthorPage() {
   const authorName = decodeURIComponent(raw);
   const { t } = useI18n();
 
+  const navigate = useNavigate();
+  const coAuthorsFromState = useRouterState({
+    select: (s) => {
+      const st = s.location.state as { coAuthors?: unknown } | undefined;
+      if (!st || !Array.isArray(st.coAuthors)) return null;
+      return st.coAuthors.map((n) => String(n)).filter((n) => n.trim().length > 0);
+    },
+  });
+
+  const parts = splitAuthorNames(authorName);
+
+  useEffect(() => {
+    if (parts.length <= 1) return;
+    // HistoryState is not module-augmented; coAuthors is read via useRouterState cast.
+    void navigate({
+      to: "/author/$authorName",
+      params: { authorName: parts[0]! },
+      state: { coAuthors: parts } as never,
+      replace: true,
+    });
+  }, [authorName]); // intentionally key off raw param; parts derived from it
+
+  const displayName = parts.length > 1 ? parts[0]! : authorName;
+
   const [sort, setSort] = useState<BookSortOption>("rating");
 
   const { data: books = [], isLoading } = useQuery(
-    authorBooksSortedQuery(authorName, sort, "all"),
+    authorBooksSortedQuery(displayName, sort, "all"),
   );
 
   const avgRating =
@@ -41,6 +67,13 @@ function AuthorPage() {
       ? books.reduce((sum, b) => sum + (b.rating || 0), 0) / books.length
       : 0;
   const topBook = books[0];
+
+  const chipAuthors =
+    coAuthorsFromState && coAuthorsFromState.length > 1
+      ? coAuthorsFromState
+      : parts.length > 1
+        ? parts
+        : null;
 
   const sortOptions: { value: BookSortOption; label: string }[] = [
     { value: "rating", label: t("author.sortRating") },
@@ -66,7 +99,7 @@ function AuthorPage() {
               Author
             </p>
             <h1 className="mt-0.5 font-display text-2xl font-extrabold text-foreground sm:text-3xl">
-              {authorName}
+              {displayName}
             </h1>
             <div className="mt-1.5 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
               <span>
@@ -76,6 +109,14 @@ function AuthorPage() {
               </span>
               {books.length > 0 ? <Rating value={avgRating} className="text-sm" /> : null}
             </div>
+            {chipAuthors ? (
+              <div className="mt-2 text-sm text-muted-foreground">
+                <AuthorLinks
+                  authors={chipAuthors}
+                  linkClassName="font-medium text-gold hover:underline"
+                />
+              </div>
+            ) : null}
           </div>
         </div>
       </section>

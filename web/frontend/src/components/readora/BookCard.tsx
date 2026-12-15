@@ -1,8 +1,15 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { BookOpen } from "lucide-react";
 
+import { AuthorLinks } from "@/components/readora/AuthorLinks";
 import { Rating } from "@/components/readora/Rating";
+import {
+  prefetchPdpQueries,
+  prefetchPdpQueriesDepth2,
+  seedBookDetailCache,
+} from "@/features/books/queries";
 import type { Book } from "@/features/books/types";
 import { formatPrice, getDeterministicBasePrice } from "@/lib/ecommerce";
 import { useI18n } from "@/lib/i18n";
@@ -20,9 +27,12 @@ function openLibraryCover(
 export const BookCover = memo(function BookCover({
   book,
   className,
+  priority = false,
 }: {
   book: Pick<Book, "title" | "cover_url" | "isbn" | "isbn13">;
   className?: string | undefined;
+  /** Above-the-fold / carousel page-1: eager fetch so beige placeholders clear first. */
+  priority?: boolean | undefined;
 }) {
   // Source chain: catalog cover_url -> Open Library by ISBN -> placeholder.
   // List cards cannot afford a backend resolve per card, so a dead primary
@@ -59,7 +69,8 @@ export const BookCover = memo(function BookCover({
           width={200}
           height={300}
           decoding="async"
-          loading="lazy"
+          loading={priority ? "eager" : "lazy"}
+          fetchPriority={priority ? "high" : "auto"}
           referrerPolicy="no-referrer"
           onError={() => setSourceIndex((prev) => prev + 1)}
           className="h-full w-full object-cover"
@@ -80,6 +91,8 @@ export const BookCard = memo(function BookCard({
   showFormat = false,
   showListPrice = true,
   badge,
+  priority = false,
+  enablePrefetch = true,
 }: {
   book: Book;
   className?: string | undefined;
@@ -87,9 +100,71 @@ export const BookCard = memo(function BookCard({
   showFormat?: boolean | undefined;
   showListPrice?: boolean | undefined;
   badge?: "bestseller" | "deal" | string | null | undefined;
+  /** Eager cover fetch for carousel page-1 / above-the-fold. */
+  priority?: boolean | undefined;
+  /** When false (e.g. PDP related strips), skip IO/hover API prefetch so covers win the network. */
+  enablePrefetch?: boolean | undefined;
 }) {
   const { t } = useI18n();
+  const qc = useQueryClient();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const prefetchedRef = useRef(false);
+  const hoverIntentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bookId = String(book.id);
+
+  const clearHoverIntent = () => {
+    if (hoverIntentTimerRef.current == null) return;
+    clearTimeout(hoverIntentTimerRef.current);
+    hoverIntentTimerRef.current = null;
+  };
+
+  const prefetchDepth2 = () => {
+    if (!enablePrefetch) return;
+    clearHoverIntent();
+    seedBookDetailCache(qc, book);
+    prefetchedRef.current = true;
+    prefetchPdpQueriesDepth2(qc, bookId);
+  };
+
+  const onHoverIntentEnter = () => {
+    if (!enablePrefetch) return;
+    clearHoverIntent();
+    hoverIntentTimerRef.current = setTimeout(prefetchDepth2, 140);
+  };
+
+  const onNavigateIntent = () => {
+    // Seed before route change so PDP does not flash the full-page skeleton.
+    seedBookDetailCache(qc, book);
+    if (!enablePrefetch) return;
+    prefetchedRef.current = true;
+    prefetchPdpQueries(qc, bookId);
+  };
+
+  useEffect(() => {
+    prefetchedRef.current = false;
+    clearHoverIntent();
+    if (!enablePrefetch) return;
+    const el = rootRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        if (prefetchedRef.current) return;
+        prefetchedRef.current = true;
+        seedBookDetailCache(qc, book);
+        prefetchPdpQueries(qc, bookId);
+        observer.disconnect();
+      },
+      { rootMargin: "200px 0px", threshold: 0.01 },
+    );
+    observer.observe(el);
+    return () => {
+      clearHoverIntent();
+      observer.disconnect();
+    };
+  }, [book, bookId, qc, enablePrefetch]);
+
   const price = getDeterministicBasePrice(book);
   const listPrice =
     book.list_price != null && book.list_price > price
@@ -132,11 +207,20 @@ export const BookCard = memo(function BookCard({
       : null;
 
   return (
-    <div className={cn("group block", className)}>
+    <div
+      ref={rootRef}
+      className={cn("group block", className)}
+      onPointerEnter={onHoverIntentEnter}
+      onPointerLeave={clearHoverIntent}
+      onFocus={prefetchDepth2}
+      onTouchStart={prefetchDepth2}
+      onPointerDown={onNavigateIntent}
+    >
       <Link to="/book/$bookId" params={{ bookId }} className="block">
         <div className="relative">
           <BookCover
             book={book}
+            priority={priority}
             className="aspect-[2/3] w-full transition-transform group-hover:-translate-y-1"
           />
           {resolvedBadgeLabel ? (
@@ -152,22 +236,18 @@ export const BookCard = memo(function BookCard({
             </span>
           ) : null}
         </div>
-        <p className="mt-3 line-clamp-2 min-h-[2.5rem] text-sm font-bold leading-snug text-foreground group-hover:text-gold transition-colors">
+        <p dir="auto" className="mt-3 line-clamp-2 min-h-[2.5rem] text-sm font-bold leading-snug text-foreground group-hover:text-gold transition-colors">
           {book.title}
         </p>
       </Link>
 
-      {book.author_name ? (
-        <Link
-          to="/author/$authorName"
-          params={{ authorName: book.author_name }}
-          className="mt-0.5 block truncate text-xs text-muted-foreground transition-colors hover:text-gold hover:underline"
-        >
-          {book.author_name}
-        </Link>
-      ) : (
-        <p className="mt-0.5 truncate text-xs text-muted-foreground">{book.author_name}</p>
-      )}
+      {book.authors?.length || book.author_name ? (
+        <AuthorLinks
+          authors={book.authors?.length ? book.authors : [book.author_name!]}
+          className="mt-0.5 block truncate text-xs text-muted-foreground"
+          linkClassName="transition-colors hover:text-gold hover:underline"
+        />
+      ) : null}
 
       <Link to="/book/$bookId" params={{ bookId }} className="mt-1 flex items-center gap-1.5 text-xs">
         <Rating value={book.rating} className="text-xs" />

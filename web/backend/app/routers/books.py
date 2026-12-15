@@ -1,10 +1,13 @@
 import math
+import re
 import time
 from typing import Annotated, Any, Optional, List, Literal
-from fastapi import APIRouter, Depends, Query, HTTPException, Response
+from fastapi import APIRouter, Depends, Query, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
 from app.core.database import get_conn
+from app.core.deps import get_optional_user, reject_stale_token, viewer_languages
+from app.db.models import User
 from app.core.config import settings
 from app.core.redis_client import cache_get_json, cache_header, cache_set_json
 from app.db.session import SessionLocal, get_db
@@ -19,10 +22,9 @@ from app.schemas.book import (
     SampleReview,
 )
 from app.services.amazon_recommender import (
+    _collapse_same_work_books,
     _ml_candidates,
     get_customers_also_bought_or_read,
-    get_customers_also_viewed,
-    get_frequently_bought_together,
     get_related_products,
 )
 from app.services.book_service import (
@@ -50,6 +52,7 @@ def list_books(
     language: Optional[List[str]] = Query(default=None),
     sort: Literal[
         "rating",
+        "bayesian",
         "ratings_count",
         "trending",
         "title",
@@ -104,15 +107,26 @@ def trending_books(response: Response, limit: int = Query(10, ge=1, le=50)):
     set_cached_trending(limit, books)
     return books
 
+# Bo hop / tuyen tap nhieu tap (vd "#1-7") chu yeu do fan cham diem, lam lech bang xep hang.
+_BUNDLE_TITLE = re.compile(r"box(?:ed)?\s*set|#\d+(?:\.\d+)?\s*-\s*\d+", re.IGNORECASE)
+
 @router.get("/top-rated", response_model=List[Book])
 def top_rated_books(limit: int = Query(20, ge=1, le=100)):
-    # Danh sach sach co diem danh gia cao
+    # Xep theo diem co trong so; moi tac pham 1 an ban, 1 sach / tac gia
+    cache_key = f"books:top-rated:v3:{limit}"
+    cached = cache_get_json(cache_key)
+    if isinstance(cached, list) and cached:
+        return cached
     db_type, conn = get_conn()
     try:
-        rows = repo.get_top_rated_books(conn, db_type, limit)
+        rows = repo.get_top_rated_books(conn, db_type, limit * 8)
     finally:
         conn.close()
-    return [Book(**format_book(r)) for r in rows]
+    candidates = [format_book(r) for r in rows]
+    candidates = [b for b in candidates if not _BUNDLE_TITLE.search(str(b.get("title") or ""))]
+    books = [Book(**b) for b in _collapse_same_work_books(candidates, limit=limit, max_per_author=1)]
+    cache_set_json(cache_key, [b.model_dump() for b in books], 300)
+    return books
 
 @router.get("/search", response_model=List[Book])
 def search_books(q: str = Query(..., min_length=2), limit: int = Query(30, ge=1, le=100)):
@@ -281,91 +295,43 @@ def similar_books(
     return payload
 
 def _compute_amazon_payload(
-    db: Session, book_id: int, also_bought_filter: str, limit: int
+    db: Session, book_id: int, also_bought_filter: str, limit: int, languages: list[str]
 ) -> dict[str, Any]:
     target = get_book_by_id_cached(book_id)
     if not target:
         raise HTTPException(status_code=404, detail="Book not found")
 
-    is_sqlite = False
-    try:
-        is_sqlite = "sqlite" in str(db.get_bind().url).lower()
-    except Exception:
-        pass
-
-    # Compute ML candidates once and share across all 4 sections instead of
-    # invoking the model service + ID resolution 3-4 separate times.
+    # ML candidates are computed once and shared by the sections below.
     ml_ids = _ml_candidates([book_id], limit=min(48, max(limit * 2, 36)))
+    also_bought = get_customers_also_bought_or_read(
+        db, book_id, filter_key=also_bought_filter, limit=limit, _target=target, _ml_ids=ml_ids,
+        languages=languages,
+    )
 
-    if is_sqlite:
-        fbt = get_frequently_bought_together(db, book_id, limit=2, _target=target, _ml_ids=ml_ids)
-        also_viewed = get_customers_also_viewed(db, book_id, limit=limit, _target=target, _ml_ids=ml_ids)
-        also_bought = get_customers_also_bought_or_read(
-            db, book_id, filter_key=also_bought_filter, limit=limit, _target=target, _ml_ids=ml_ids
-        )
-    else:
-        from concurrent.futures import ThreadPoolExecutor
-        from app.db.session import SessionLocal
-
-        def _run_fbt():
-            s = SessionLocal()
-            try:
-                return get_frequently_bought_together(s, book_id, limit=2, _target=target, _ml_ids=ml_ids)
-            finally:
-                s.close()
-
-        def _run_also_viewed():
-            s = SessionLocal()
-            try:
-                return get_customers_also_viewed(s, book_id, limit=limit, _target=target, _ml_ids=ml_ids)
-            finally:
-                s.close()
-
-        def _run_also_bought():
-            s = SessionLocal()
-            try:
-                return get_customers_also_bought_or_read(
-                    s, book_id, filter_key=also_bought_filter, limit=limit, _target=target, _ml_ids=ml_ids
-                )
-            finally:
-                s.close()
-
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            fut_fbt = pool.submit(_run_fbt)
-            fut_av = pool.submit(_run_also_viewed)
-            fut_ab = pool.submit(_run_also_bought)
-            fbt = fut_fbt.result()
-            also_viewed = fut_av.result()
-            also_bought = fut_ab.result()
-
-    also_viewed_ids = {book_id}
-    for b in also_viewed:
-        if isinstance(b, dict) and b.get("id") is not None:
-            also_viewed_ids.add(int(b["id"]))
-
-    exclude_ids = set(also_viewed_ids)
-    for b in fbt.get("books", []):
-        if isinstance(b, dict) and b.get("id") is not None:
-            exclude_ids.add(int(b["id"]))
+    exclude_ids = {book_id}
     for b in also_bought.get("books", []):
         if isinstance(b, dict) and b.get("id") is not None:
             exclude_ids.add(int(b["id"]))
 
-    related = get_related_products(db, book_id, exclude_ids=exclude_ids, limit=limit, _target=target, _ml_ids=ml_ids)
+    related = get_related_products(
+        db, book_id, exclude_ids=exclude_ids, limit=limit, _target=target, _ml_ids=ml_ids, languages=languages
+    )
     if not related:
-        related = get_related_products(db, book_id, exclude_ids=also_viewed_ids, limit=limit, _target=target, _ml_ids=ml_ids)
+        related = get_related_products(
+            db, book_id, exclude_ids={book_id}, limit=limit, _target=target, _ml_ids=ml_ids, languages=languages
+        )
     return AmazonRecsResponse(
-        frequently_bought_together=fbt,
-        customers_also_viewed=also_viewed,
         customers_also_bought=also_bought,
         related_products=related,
     ).model_dump()
 
 
-def _fresh_amazon_payload(book_id: int, also_bought_filter: str, limit: int) -> dict[str, Any]:
+def _fresh_amazon_payload(
+    book_id: int, also_bought_filter: str, limit: int, languages: list[str]
+) -> dict[str, Any]:
     fresh_db = SessionLocal()
     try:
-        return _compute_amazon_payload(fresh_db, book_id, also_bought_filter, limit)
+        return _compute_amazon_payload(fresh_db, book_id, also_bought_filter, limit, languages)
     finally:
         fresh_db.close()
 
@@ -373,34 +339,37 @@ def _fresh_amazon_payload(book_id: int, also_bought_filter: str, limit: int) -> 
 @router.get("/{book_id}/amazon-recs", response_model=AmazonRecsResponse)
 def amazon_recommendations(
     book_id: int,
+    request: Request,
     response: Response,
     db: Annotated[Session, Depends(get_db)],
-    also_bought_filter: str = Query(default="similar", max_length=100),
+    user: Annotated[Optional[User], Depends(get_optional_user)],
+    also_bought_filter: str = Query(default="", max_length=100),
     limit: int = Query(24, ge=1, le=24),
 ):
+    reject_stale_token(request, user)
     started = time.monotonic()
-    cache_key = f"amazon:recs:{book_id}:{also_bought_filter}:{limit}"
+    languages = viewer_languages(request, db, user)
+    response.headers["Vary"] = "Accept-Language, Authorization"
+    cache_key = f"amazon:recs:v3:{book_id}:{also_bought_filter}:{limit}:{','.join(languages)}"
     hard_ttl = settings.AMAZON_CACHE_TTL_SECONDS
     if hard_ttl <= 0:
-        return _compute_amazon_payload(db, book_id, also_bought_filter, limit)
+        return _compute_amazon_payload(db, book_id, also_bought_filter, limit, languages)
 
     def _valid(payload: Any) -> bool:
         if not isinstance(payload, dict):
             return False
         return bool(
-            payload.get("customers_also_viewed")
-            or payload.get("related_products")
+            payload.get("related_products")
             or (payload.get("customers_also_bought") or {}).get("books")
-            or (payload.get("frequently_bought_together") or {}).get("books")
         )
 
     payload, state = swr_or_compute(
         cache_key,
-        lambda: _compute_amazon_payload(db, book_id, also_bought_filter, limit),
+        lambda: _compute_amazon_payload(db, book_id, also_bought_filter, limit, languages),
         soft_seconds=min(settings.AMAZON_SWR_SOFT_SECONDS, max(1, hard_ttl // 2)),
         hard_ttl=hard_ttl,
         is_valid=_valid,
-        background_compute=lambda: _fresh_amazon_payload(book_id, also_bought_filter, limit),
+        background_compute=lambda: _fresh_amazon_payload(book_id, also_bought_filter, limit, languages),
     )
     response.headers["X-Cache"] = cache_state_header(state)
     response.headers["Server-Timing"] = timing_header(started)

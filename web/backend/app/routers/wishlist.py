@@ -1,12 +1,14 @@
-from typing import Annotated
+import logging
+from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
 from app.db.models import User, WishlistItem
 from app.db.session import get_db
+from app.services.session_recommender import append_event as append_session_event
 
 router = APIRouter(prefix="/api/wishlist", tags=["wishlist"])
 
@@ -31,6 +33,7 @@ def add_wishlist(
     body: WishlistIn,
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    x_session_id: Annotated[Optional[str], Header(alias="X-Session-ID")] = None,
 ):
     existing = (
         db.query(WishlistItem)
@@ -43,6 +46,11 @@ def add_wishlist(
     db.add(row)
     db.commit()
     db.refresh(row)
+    try:
+        append_session_event(db, user.id, x_session_id, body.book_id, "medium")
+    except Exception:
+        db.rollback()
+        logging.getLogger(__name__).exception("session medium-event append failed on wishlist")
     return WishlistOut(id=row.id, book_id=row.book_id)
 
 

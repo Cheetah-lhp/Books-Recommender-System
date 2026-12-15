@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_conn
+from app.core.languages import normalize_language_code, normalize_language_list
 from app.core.redis_client import cache_get_json, cache_set_json
 from app.db.models import BrowsingHistory, OrderItem, Review, UserBook
 from app.services import ml_client
@@ -29,7 +30,6 @@ import app.repositories.book_repo as repo
 logger = logging.getLogger(__name__)
 
 AVAILABLE_ALSO_BOUGHT_FILTERS: list[dict[str, str]] = [
-    {"key": "similar", "label": "Similar"},
     {"key": "series", "label": "Series"},
     {"key": "author", "label": "Author"},
     {"key": "categories", "label": "Categories"},
@@ -129,6 +129,10 @@ def _collapse_same_work_books(
     return result
 
 
+def _in_languages(book: dict[str, Any], languages: list[str]) -> bool:
+    return normalize_language_code(book.get("language")) in languages
+
+
 def _hydrate_ordered_ids(
     book_ids: list[int],
     exclude_ids: Optional[set[int]] = None,
@@ -137,6 +141,7 @@ def _hydrate_ordered_ids(
     seed_author: Optional[str] = None,
     max_seed_author: Optional[int] = None,
     max_per_author: Optional[int] = None,
+    languages: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
     """Fetch book rows for ordered numeric IDs, preserving order and formatting."""
     excluded = exclude_ids or set()
@@ -158,6 +163,8 @@ def _hydrate_ordered_ids(
     by_id = get_books_by_ids_cached(ordered_unique)
 
     ordered_books = [by_id[bid] for bid in ordered_unique if bid in by_id]
+    if languages:
+        ordered_books = [b for b in ordered_books if _in_languages(b, languages)]
     return _collapse_same_work_books(
         ordered_books,
         exclude_work_keys=exclude_work_keys,
@@ -168,13 +175,69 @@ def _hydrate_ordered_ids(
     )
 
 
+def _editions_in_languages(book_ids: list[int], languages: list[str]) -> dict[int, int]:
+    """``{book_id: edition_id}`` for the works that exist in ``languages``, via the model.
+
+    ``books.work_id`` has no index, so the model's work/language table answers this."""
+    ids = list(dict.fromkeys(book_ids))[:200]
+    if not ids or time.monotonic() < _ml_down_until:
+        return {}
+    db_type, conn = get_conn()
+    try:
+        rows = repo.get_id_map(conn, db_type, ids)
+    finally:
+        conn.close()
+    response = ml_client.recommend_from_model(
+        {
+            "preferences": {"languages": languages},
+            "candidates": [str(i) for i in ids],
+            "limit": len(ids),
+            "id_map": {str(r["id"]): str(r["goodreads_id"]) for r in rows if r.get("goodreads_id") is not None},
+        }
+    )
+    if not response or not isinstance(response.get("books"), list):
+        return {}
+    editions: dict[int, int] = {}
+    for item in response["books"]:
+        source, edition = _to_int(item.get("id")), _to_int(item.get("edition_id"))
+        if source is not None and edition is not None:
+            editions[source] = edition
+    return editions
+
+
+def localize_books(books: list[dict[str, Any]], languages: Optional[list[str]]) -> list[dict[str, Any]]:
+    """Swap books in other languages for the same work in ``languages``; drop those without one."""
+    languages = normalize_language_list(languages)
+    if not languages or not books:
+        return books
+    foreign = [int(b["id"]) for b in books if not _in_languages(b, languages)]
+    editions = _editions_in_languages(foreign, languages) if foreign else {}
+    replacements = get_books_by_ids_cached(list(editions.values())) if editions else {}
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for book in books:
+        if not _in_languages(book, languages):
+            swapped = replacements.get(editions.get(int(book["id"])))
+            if swapped is None or not _in_languages(swapped, languages):
+                continue
+            book = {**book, **swapped}  # keeps ranking extras such as score/reason
+        if str(book.get("id")) not in seen:
+            seen.add(str(book.get("id")))
+            result.append(book)
+    return _collapse_same_work_books(result, limit=len(result))
+
+
 def _ml_candidates(
     seed_book_ids: list[int],
     user_id: Optional[str] = None,
     genres: Optional[list[str]] = None,
     limit: int = 24,
+    languages: Optional[list[str]] = None,
 ) -> list[int]:
-    """Query ML recommender service (:8001) and return web book IDs, or [] if down."""
+    """Query ML recommender service (:8001) and return web book IDs, or [] if down.
+
+    With ``languages`` the model keeps only works available in them and names the
+    matching edition, which is returned instead of the work's default edition."""
     global _ml_down_until
     if time.monotonic() < _ml_down_until:
         return []
@@ -184,6 +247,8 @@ def _ml_candidates(
     ml_cache_key = None
     if len(seed_book_ids) == 1 and not genres and not user_id:
         ml_cache_key = f"ml:cands:{seed_book_ids[0]}:{limit}"
+        if languages:
+            ml_cache_key += ":" + ",".join(languages)
         cached_ml = cache_get_json(ml_cache_key)
         if isinstance(cached_ml, list):
             return cached_ml[:limit]
@@ -201,7 +266,11 @@ def _ml_candidates(
 
     payload = {
         "userId": user_id,
-        "preferences": {"genres": genres or [], "favorite_books": [str(b) for b in seed_book_ids[:5]]},
+        "preferences": {
+            "genres": genres or [],
+            "favorite_books": [str(b) for b in seed_book_ids[:5]],
+            "languages": languages or [],
+        },
         "history": [{"book_id": str(b), "status": "read"} for b in seed_book_ids[:10]],
         "ratings": [],
         "feedback": {"liked": [], "disliked": [], "hidden": []},
@@ -218,7 +287,8 @@ def _ml_candidates(
     raw_ids: list[int] = []
     for item in response["books"]:
         if isinstance(item, dict):
-            parsed = _to_int(item.get("id"))
+            edition = item.get("edition_id") if languages and namespace != "web" else None
+            parsed = _to_int(edition or item.get("id"))
             if parsed is not None:
                 raw_ids.append(parsed)
     if not raw_ids:
@@ -340,6 +410,7 @@ def _compute_browsing_recommendations(
     uid: Optional[str],
     sid: Optional[str],
     safe_limit: int,
+    languages: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     query = db.query(BrowsingHistory)
     if uid and sid:
@@ -371,7 +442,14 @@ def _compute_browsing_recommendations(
     keep_browsing = _hydrate_ordered_ids(viewed_ids, limit=safe_limit)
 
     inspired_candidates: list[int] = []
-    inspired_candidates.extend(_ml_candidates(viewed_ids[:5], user_id=uid, limit=safe_limit))
+    inspired_candidates.extend(
+        _ml_candidates(
+            viewed_ids[:5],
+            user_id=uid,
+            limit=min(48, safe_limit * 2) if languages else safe_limit,
+            languages=languages,
+        )
+    )
 
     if len(inspired_candidates) < safe_limit and keep_browsing:
         inspired_candidates.extend(_catalog_similar_ids(keep_browsing[0], limit=safe_limit * 2))
@@ -379,8 +457,14 @@ def _compute_browsing_recommendations(
     inspired_by_history = _hydrate_ordered_ids(
         inspired_candidates,
         exclude_ids=seen_viewed,
-        limit=safe_limit,
+        limit=len(inspired_candidates) if languages else safe_limit,
     )
+    if languages:
+        inspired_by_history = [
+            b
+            for b in localize_books(inspired_by_history, languages)
+            if _to_int(b.get("id")) not in seen_viewed
+        ][:safe_limit]
 
     return {
         "keep_browsing": keep_browsing,
@@ -389,13 +473,13 @@ def _compute_browsing_recommendations(
 
 
 def _fresh_browsing_recommendations(
-    uid: Optional[str], sid: Optional[str], safe_limit: int
+    uid: Optional[str], sid: Optional[str], safe_limit: int, languages: list[str]
 ) -> dict[str, Any]:
     from app.db.session import SessionLocal
 
     fresh_db = SessionLocal()
     try:
-        return _compute_browsing_recommendations(fresh_db, uid, sid, safe_limit)
+        return _compute_browsing_recommendations(fresh_db, uid, sid, safe_limit, languages)
     finally:
         fresh_db.close()
 
@@ -405,8 +489,12 @@ def get_browsing_recommendations(
     user_id: Optional[str],
     session_id: Optional[str],
     limit: int = 12,
+    languages: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    """Return keep_browsing and inspired_by_history books for user/session."""
+    """Return keep_browsing and inspired_by_history books for user/session.
+
+    ``languages`` applies to the recommendations, not to the history itself."""
+    languages = normalize_language_list(languages)
     safe_limit = max(1, min(int(limit), 50))
     uid = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
     sid = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
@@ -418,211 +506,51 @@ def get_browsing_recommendations(
         if uid
         else f"amazon:browsing:s:{sid}:{safe_limit}"
     )
+    if languages:
+        cache_key += ":" + ",".join(languages)
     hard_ttl = _cache_ttl(180)
     if hard_ttl <= 0:
-        return _compute_browsing_recommendations(db, uid, sid, safe_limit)
+        return _compute_browsing_recommendations(db, uid, sid, safe_limit, languages)
     payload, _state = swr_or_compute(
         cache_key,
-        lambda: _compute_browsing_recommendations(db, uid, sid, safe_limit),
+        lambda: _compute_browsing_recommendations(db, uid, sid, safe_limit, languages),
         soft_seconds=min(settings.AMAZON_SWR_SOFT_SECONDS, max(1, hard_ttl // 2)),
         hard_ttl=hard_ttl,
         is_valid=lambda p: isinstance(p, dict)
         and bool(p.get("keep_browsing") or p.get("inspired_by_history")),
-        background_compute=lambda: _fresh_browsing_recommendations(uid, sid, safe_limit),
+        background_compute=lambda: _fresh_browsing_recommendations(uid, sid, safe_limit, languages),
     )
     return payload
 
 
-def get_frequently_bought_together(
-    db: Session,
-    book_id: int,
-    limit: int = 2,
-    _target: Optional[dict[str, Any]] = None,
-    _ml_ids: Optional[list[int]] = None,
-) -> dict[str, Any]:
-    """Return companion books frequently bought together with book_id."""
-    safe_limit = max(1, min(int(limit), 10))
-    cache_key = f"amazon:fbt:{book_id}:{safe_limit}"
-    cached = cache_get_json(cache_key)
-    if isinstance(cached, dict) and "books" in cached and "total_price" in cached:
-        return cached
-
-    target = _target if _target is not None else _get_target_book(book_id)
-    if not target:
-        return {"books": [], "total_price": 0.0}
-
-    candidate_ids: list[int] = []
-    book_id_str = str(book_id)
-    try:
-        order_ids = [
-            r[0]
-            for r in db.query(OrderItem.order_id)
-            .filter(OrderItem.book_id == book_id_str)
-            .limit(100)
-            .all()
-        ]
-        if order_ids:
-            co_rows = (
-                db.query(OrderItem.book_id, func.count(OrderItem.id).label("cnt"))
-                .filter(OrderItem.order_id.in_(order_ids), OrderItem.book_id != book_id_str)
-                .group_by(OrderItem.book_id)
-                .order_by(desc("cnt"))
-                .limit(safe_limit * 4)
-                .all()
-            )
-            for bid_raw, _ in co_rows:
-                parsed = _to_int(bid_raw)
-                if parsed is not None:
-                    candidate_ids.append(parsed)
-    except Exception:
-        pass
-
-    if len(candidate_ids) < safe_limit and _ml_ids:
-        candidate_ids.extend(_ml_ids[: safe_limit * 4])
-    if len(candidate_ids) < safe_limit:
-        candidate_ids.extend(_catalog_similar_ids(target, limit=safe_limit * 4))
-
-    books = _hydrate_ordered_ids(candidate_ids, exclude_ids={book_id}, limit=safe_limit)
-    total_price = round(sum(float(b.get("price") or 0) for b in books), 2)
-    payload = {"books": books, "total_price": total_price}
-    ttl = _cache_ttl(300)
-    if ttl > 0:
-        cache_set_json(cache_key, payload, ttl)
-    return payload
-
-
-def get_customers_also_viewed(
-    db: Session,
-    book_id: int,
-    limit: int = 24,
-    _target: Optional[dict[str, Any]] = None,
-    _ml_ids: Optional[list[int]] = None,
-) -> list[dict[str, Any]]:
-    """Return books viewed by customers who also viewed book_id."""
-    safe_limit = max(1, min(int(limit), 100))
-    cache_key = f"amazon:also_viewed:{book_id}:{safe_limit}"
-    cached = cache_get_json(cache_key)
-    if isinstance(cached, list):
-        return cached
-
-    target = _target if _target is not None else _get_target_book(book_id)
-    if not target:
-        return []
-
-    candidate_ids: list[int] = []
-    book_id_str = str(book_id)
-    try:
-        viewers = (
-            db.query(BrowsingHistory.user_id, BrowsingHistory.session_id)
-            .filter(BrowsingHistory.book_id == book_id_str)
-            .order_by(desc(BrowsingHistory.last_viewed_at))
-            .limit(100)
-            .all()
-        )
-        uids = [v[0] for v in viewers if v[0]]
-        sids = [v[1] for v in viewers if v[1]]
-        filters = []
-        if uids:
-            filters.append(BrowsingHistory.user_id.in_(uids))
-        if sids:
-            filters.append(BrowsingHistory.session_id.in_(sids))
-        if filters:
-            co_viewed = (
-                db.query(
-                    BrowsingHistory.book_id,
-                    func.sum(BrowsingHistory.view_count).label("views"),
-                )
-                .filter(or_(*filters), BrowsingHistory.book_id != book_id_str)
-                .group_by(BrowsingHistory.book_id)
-                .order_by(desc("views"))
-                .limit(safe_limit * 2)
-                .all()
-            )
-            for bid_raw, _ in co_viewed:
-                parsed = _to_int(bid_raw)
-                if parsed is not None:
-                    candidate_ids.append(parsed)
-    except Exception:
-        pass
-
-    # Co-reviewers in user_reviews
-    try:
-        rev_users = [
-            r[0]
-            for r in db.query(Review.user_id)
-            .filter(Review.book_id == book_id_str, Review.rating >= 4)
-            .limit(50)
-            .all()
-        ]
-        if rev_users:
-            co_rev = (
-                db.query(Review.book_id, func.count(Review.id).label("cnt"))
-                .filter(Review.user_id.in_(rev_users), Review.book_id != book_id_str, Review.rating >= 4)
-                .group_by(Review.book_id)
-                .order_by(desc("cnt"))
-                .limit(safe_limit)
-                .all()
-            )
-            for bid_raw, _ in co_rev:
-                parsed = _to_int(bid_raw)
-                if parsed is not None:
-                    candidate_ids.append(parsed)
-    except Exception:
-        pass
-
-    # Co-reviewers in Goodreads reviews / sample_reviews
-    gid = _to_int(target.get("goodreads_id"))
-    db_type, conn = get_conn()
-    try:
-        total_books = repo.get_total_count(conn, db_type)
-        candidate_ids.extend(
-            repo.get_co_reviewed_book_ids(
-                conn, db_type, gid if gid is not None else book_id, limit=safe_limit
-            )
-        )
-    finally:
-        conn.close()
-
-    effective_limit = (
-        max(1, min(safe_limit, total_books - 3))
-        if total_books <= safe_limit + 4
-        else safe_limit
-    )
-
-    ml_list = _ml_ids[:effective_limit] if _ml_ids is not None else _ml_candidates([book_id], limit=effective_limit)
-    candidate_ids.extend(ml_list)
-    if len(candidate_ids) < effective_limit:
-        candidate_ids.extend(_catalog_similar_ids(target, limit=effective_limit * 2))
-
-    books = _hydrate_ordered_ids(candidate_ids, exclude_ids={book_id}, limit=effective_limit)
-    ttl = _cache_ttl(300)
-    if ttl > 0:
-        cache_set_json(cache_key, books, ttl)
-    return books
+def _default_also_bought_filter(target: Optional[dict[str, Any]]) -> str:
+    """First tab to show: the most specific relation the book actually has."""
+    if target and target.get("series_name"):
+        return "series"
+    author = str((target or {}).get("author_name") or "").strip()
+    if author and author != "Unknown Author":
+        return "author"
+    return "categories"
 
 
 def _build_also_bought_filters(target: Optional[dict[str, Any]]) -> list[dict[str, str]]:
-    filters = list(AVAILABLE_ALSO_BOUGHT_FILTERS)
-    tags = [str(t).strip() for t in ((target or {}).get("tags") or []) if str(t).strip()]
-    if tags:
-        for tag in tags[:2]:
-            filters.append({"key": f"category:{tag}", "label": tag})
-    else:
-        filters.append({"key": "category:fiction", "label": "Fiction"})
-    return filters
+    # Series / Author / Categories only. The "Categories" tab already covers the
+    # book's genre, so per-genre tabs (fantasy, young-adult, ...) would repeat it.
+    return list(AVAILABLE_ALSO_BOUGHT_FILTERS)
 
 
 def get_customers_also_bought_or_read(
     db: Session,
     book_id: int,
-    filter_key: str = "similar",
+    filter_key: str = "",
     limit: int = 24,
     _target: Optional[dict[str, Any]] = None,
     _ml_ids: Optional[list[int]] = None,
+    languages: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    """Return customers_also_bought section filtered by similar|series|author|categories|category:<name>."""
+    """Return customers_also_bought section filtered by series|author|categories|category:<name>."""
     safe_limit = max(1, min(int(limit), 100))
-    raw_filter = (filter_key or "similar").strip()
+    raw_filter = (filter_key or "").strip()
     is_cat_prefix = raw_filter.lower().startswith("category:") and len(raw_filter) > len("category:")
     if is_cat_prefix:
         cat_name = raw_filter.split(":", 1)[1].strip()
@@ -630,14 +558,20 @@ def get_customers_also_bought_or_read(
     else:
         norm_filter = raw_filter.lower()
         if norm_filter not in _VALID_ALSO_BOUGHT_FILTERS:
-            norm_filter = "similar"
+            norm_filter = ""  # resolved from the target below
 
-    cache_key = f"amazon:also_bought:{book_id}:{norm_filter}:{safe_limit}"
+    target = _target if _target is not None else _get_target_book(book_id)
+    if not norm_filter:
+        norm_filter = _default_also_bought_filter(target)
+
+    cache_key = f"amazon:also_bought:v3:{book_id}:{norm_filter}:{safe_limit}"
+    languages = normalize_language_list(languages)
+    if languages:
+        cache_key += ":" + ",".join(languages)
     cached = cache_get_json(cache_key)
     if isinstance(cached, dict) and "books" in cached and "available_filters" in cached:
         return cached
 
-    target = _target if _target is not None else _get_target_book(book_id)
     available_filters = _build_also_bought_filters(target)
     if not target:
         return {
@@ -651,6 +585,8 @@ def get_customers_also_bought_or_read(
     seed_author = str(target.get("author_name") or "").strip() or None
     # Pull extra rows before work-collapse so the carousel still fills.
     fetch_limit = min(100, max(safe_limit * 6, safe_limit + 5))
+    # Keep spares when a language filter may drop some of them.
+    pool_limit = fetch_limit if languages else safe_limit
 
     books: list[dict[str, Any]] = []
     if is_cat_prefix:
@@ -669,7 +605,7 @@ def get_customers_also_bought_or_read(
         books = _collapse_same_work_books(
             [format_book(r) for r in rows if _to_int(r.get("id")) != book_id],
             exclude_work_keys=exclude_works,
-            limit=safe_limit,
+            limit=pool_limit,
         )
     elif norm_filter == "author":
         author_name = str(target.get("author_name") or "").strip()
@@ -690,7 +626,7 @@ def get_customers_also_bought_or_read(
             books = _collapse_same_work_books(
                 [format_book(r) for r in rows if _to_int(r.get("id")) != book_id],
                 exclude_work_keys=exclude_works,
-                limit=safe_limit,
+                limit=pool_limit,
             )
     elif norm_filter == "series":
         series_name = target.get("series_name")
@@ -714,7 +650,7 @@ def get_customers_also_bought_or_read(
             books = _collapse_same_work_books(
                 [format_book(r) for r in rows if _to_int(r.get("id")) != book_id],
                 exclude_work_keys=exclude_works,
-                limit=safe_limit,
+                limit=pool_limit,
             )
         if not books:
             candidate_ids = _catalog_similar_ids(target, limit=fetch_limit)
@@ -722,110 +658,30 @@ def get_customers_also_bought_or_read(
                 candidate_ids,
                 exclude_ids={book_id},
                 exclude_work_keys=exclude_works,
-                limit=safe_limit,
+                limit=pool_limit,
                 seed_author=seed_author,
                 max_seed_author=1,
                 max_per_author=1,
             )
     elif norm_filter == "categories":
-        tags = [str(t) for t in (target.get("tags") or []) if str(t).strip()]
-        if tags:
-            db_type, conn = get_conn()
-            try:
-                _, rows = repo.get_books_paginated(
-                    conn,
-                    db_type,
-                    limit=fetch_limit,
-                    offset=0,
-                    category=tags[:1],
-                    sort="bestsellers",
-                )
-            finally:
-                conn.close()
-            books = _collapse_same_work_books(
-                [format_book(r) for r in rows if _to_int(r.get("id")) != book_id],
-                exclude_work_keys=exclude_works,
-                limit=safe_limit,
-            )
-        if not books:
-            books = _hydrate_ordered_ids(
-                _catalog_similar_ids(target, limit=fetch_limit),
-                exclude_ids={book_id},
-                exclude_work_keys=exclude_works,
-                limit=safe_limit,
-                seed_author=seed_author,
-                max_seed_author=1,
-                max_per_author=1,
-            )
-    else:
-        # "similar": combine orders, user_books shelves, ML, catalog similar
-        candidate_ids: list[int] = []
-        book_id_str = str(book_id)
-        try:
-            order_ids = [
-                r[0]
-                for r in db.query(OrderItem.order_id)
-                .filter(OrderItem.book_id == book_id_str)
-                .limit(100)
-                .all()
-            ]
-            if order_ids:
-                co_orders = (
-                    db.query(OrderItem.book_id, func.count(OrderItem.id).label("cnt"))
-                    .filter(OrderItem.order_id.in_(order_ids), OrderItem.book_id != book_id_str)
-                    .group_by(OrderItem.book_id)
-                    .order_by(desc("cnt"))
-                    .limit(fetch_limit)
-                    .all()
-                )
-                for bid_raw, _ in co_orders:
-                    parsed = _to_int(bid_raw)
-                    if parsed is not None:
-                        candidate_ids.append(parsed)
-        except Exception:
-            pass
-
-        try:
-            shelf_users = [
-                r[0]
-                for r in db.query(UserBook.user_id)
-                .filter(UserBook.book_id == book_id_str)
-                .limit(50)
-                .all()
-            ]
-            if shelf_users:
-                co_shelved = (
-                    db.query(UserBook.book_id, func.count(UserBook.id).label("cnt"))
-                    .filter(UserBook.user_id.in_(shelf_users), UserBook.book_id != book_id_str)
-                    .group_by(UserBook.book_id)
-                    .order_by(desc("cnt"))
-                    .limit(fetch_limit)
-                    .all()
-                )
-                for bid_raw, _ in co_shelved:
-                    parsed = _to_int(bid_raw)
-                    if parsed is not None:
-                        candidate_ids.append(parsed)
-        except Exception:
-            pass
-
-        ml_limit = min(48, fetch_limit)
-        candidate_ids.extend(
-            _ml_ids[:ml_limit] if _ml_ids is not None else _ml_candidates([book_id], limit=ml_limit)
-        )
-        # Always blend catalog similar so same-author editions cannot monopolize.
-        candidate_ids.extend(_catalog_similar_ids(target, limit=fetch_limit))
-
+        # Books sharing the most of THIS book's categories (all of them, not just the
+        # first), ranked by number of shared categories, then rating. A single-genre
+        # bestseller query on a broad genre such as "fiction" times out on the full catalog.
         books = _hydrate_ordered_ids(
-            candidate_ids,
+            _catalog_similar_ids(target, limit=fetch_limit),
             exclude_ids={book_id},
             exclude_work_keys=exclude_works,
-            limit=safe_limit,
+            limit=pool_limit,
             seed_author=seed_author,
             max_seed_author=1,
             max_per_author=1,
         )
-
+    if languages:
+        books = _collapse_same_work_books(
+            [b for b in localize_books(books, languages) if _to_int(b.get("id")) != book_id],
+            exclude_work_keys=exclude_works,
+            limit=safe_limit,
+        )
     payload = {
         "filter": norm_filter,
         "available_filters": available_filters,
@@ -844,8 +700,11 @@ def get_related_products(
     limit: int = 24,
     _target: Optional[dict[str, Any]] = None,
     _ml_ids: Optional[list[int]] = None,
+    languages: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
-    """Return broader related products excluding target book_id and exclude_ids."""
+    """Return broader related products excluding target book_id and exclude_ids.
+
+    ``languages`` restricts every source (model, catalog, trending) to those languages."""
     safe_limit = max(1, min(int(limit), 100))
     excluded: set[int] = {book_id}
     if exclude_ids is not None:
@@ -857,7 +716,10 @@ def get_related_products(
     excl_key = hashlib.md5(
         ",".join(str(x) for x in sorted(excluded)).encode("utf-8")
     ).hexdigest()[:12]
+    languages = normalize_language_list(languages)
     cache_key = f"amazon:related:{book_id}:{safe_limit}:{excl_key}"
+    if languages:
+        cache_key += ":" + ",".join(languages)
     cached = cache_get_json(cache_key)
     if isinstance(cached, list):
         return cached
@@ -868,14 +730,25 @@ def get_related_products(
 
     candidate_ids: list[int] = []
     need = safe_limit + len(excluded)
-    if _ml_ids is not None:
+    if languages:
+        # The shared ``_ml_ids`` were computed without a language filter.
+        candidate_ids.extend(_ml_candidates([book_id], limit=48, languages=languages))
+    elif _ml_ids is not None:
         candidate_ids.extend(_ml_ids[:need])
     else:
         candidate_ids.extend(_ml_candidates([book_id], limit=need))
-    if len([c for c in candidate_ids if c not in excluded]) < safe_limit:
+    used_catalog = len([c for c in candidate_ids if c not in excluded]) < safe_limit
+    if used_catalog:
         candidate_ids.extend(_catalog_similar_ids(target, limit=need))
 
-    books = _hydrate_ordered_ids(candidate_ids, exclude_ids=excluded, limit=safe_limit)
+    books = _hydrate_ordered_ids(
+        candidate_ids, exclude_ids=excluded, limit=safe_limit, languages=languages
+    )
+    if languages and not used_catalog and len(books) < safe_limit:
+        candidate_ids.extend(_catalog_similar_ids(target, limit=need))
+        books = _hydrate_ordered_ids(
+            candidate_ids, exclude_ids=excluded, limit=safe_limit, languages=languages
+        )
     if len(books) < safe_limit:
         already = excluded | {_to_int(b.get("id")) for b in books if b.get("id") is not None}
         db_type, conn = get_conn()
@@ -886,6 +759,8 @@ def get_related_products(
         for row in trending:
             rid = _to_int(row.get("id"))
             if rid is not None and rid not in already:
+                if languages and not _in_languages(row, languages):
+                    continue
                 already.add(rid)
                 books.append(format_book(row))
                 if len(books) >= safe_limit:

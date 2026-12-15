@@ -5,6 +5,9 @@ ARG INSTALL_SESSION=0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
+    && if [ "$INSTALL_SESSION" = "1" ]; then \
+         apt-get install -y --no-install-recommends libgomp1; \
+       fi \
     && if [ "$INSTALL_TRAIN" = "1" ]; then \
          apt-get install -y --no-install-recommends openjdk-21-jre-headless; \
        fi \
@@ -27,7 +30,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       python -c "import subprocess,sys,tomllib; p=tomllib.load(open('pyproject.toml','rb'))['project']; subprocess.check_call([sys.executable,'-m','pip','install',*p['dependencies'],*p['optional-dependencies']['serve']])"; \
     fi \
     && pip install --no-deps .
-# Session hybrid (SASRec) needs CPU-only torch. Off => /session/recommend reports 503 and the web hides the row.
+# Session hybrid needs CPU-only torch and LightGBM (libgomp). Off => /session/recommend reports 503 and the web hides the row.
 RUN --mount=type=cache,target=/root/.cache/pip \
     if [ "$INSTALL_SESSION" = "1" ]; then \
       python -c "import subprocess,sys,tomllib; p=tomllib.load(open('pyproject.toml','rb'))['project']; subprocess.check_call([sys.executable,'-m','pip','install','--extra-index-url','https://download.pytorch.org/whl/cpu',*p['optional-dependencies']['session-serve']])"; \

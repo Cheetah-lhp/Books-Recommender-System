@@ -229,6 +229,7 @@ function RecommendPage() {
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["user-books"] });
+      void qc.invalidateQueries({ queryKey: ["for-you"] });
     },
     onError: () => toast.error("Could not update shelf"),
   });
@@ -402,7 +403,7 @@ function RecommendPage() {
               </p>
             </div>
             <Button asChild variant="outline" className="rounded-full">
-              <Link to="/discover">I&apos;m finished rating »</Link>
+              <Link to="/discover">{remaining > 0 ? "Skip for now »" : "I'm finished rating »"}</Link>
             </Button>
           </div>
 
@@ -459,11 +460,13 @@ function RecommendPage() {
             </div>
           </div>
 
-          <div className="mt-8 flex justify-center">
-            <Button asChild className="rounded-full bg-primary px-8 text-primary-foreground">
-              <Link to="/discover">View recommendations</Link>
-            </Button>
-          </div>
+          {remaining === 0 ? (
+            <div className="mt-8 flex justify-center">
+              <Button asChild className="rounded-full bg-primary px-8 text-primary-foreground">
+                <Link to="/discover">View recommendations</Link>
+              </Button>
+            </div>
+          ) : null}
         </section>
       ) : null}
     </AppShell>

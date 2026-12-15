@@ -1,5 +1,6 @@
-import { queryOptions } from "@tanstack/react-query";
-import { apiFetch } from "@/shared/api/client";
+import { queryOptions, type QueryClient } from "@tanstack/react-query";
+import { apiFetch, getApiUrl } from "@/shared/api/client";
+import { authFetch } from "@/lib/auth-api";
 import { categorySearchTerms } from "@/lib/categories";
 import type {
   AmazonRecFilterOption,
@@ -159,50 +160,6 @@ export function booksFilteredPageQuery(opts: {
   });
 }
 
-export function newReleasesQuery(limit = 12, format: BookFormatFilter = "all") {
-  const safeLimit = Math.min(100, Math.max(1, limit));
-  return queryOptions({
-    queryKey: ["books", "new-releases", safeLimit, format],
-    queryFn: async (): Promise<Book[]> => {
-      try {
-        const params = new URLSearchParams({
-          limit: String(safeLimit),
-          sort: "new_releases",
-        });
-        if (format !== "all") params.set("format", format);
-        const result = await apiFetch<{ data?: Record<string, unknown>[] }>(`/books?${params.toString()}`);
-        return (result.data ?? []).map(normalizeBook);
-      } catch (err) {
-        console.warn("[newReleasesQuery] Fallback to empty list:", err);
-        return [];
-      }
-    },
-    staleTime: 5 * 60 * 1000,
-  });
-}
-
-export function bestsellersQuery(limit = 12, format: BookFormatFilter = "all") {
-  const safeLimit = Math.min(100, Math.max(1, limit));
-  return queryOptions({
-    queryKey: ["books", "bestsellers", safeLimit, format],
-    queryFn: async (): Promise<Book[]> => {
-      try {
-        const params = new URLSearchParams({
-          limit: String(safeLimit),
-          sort: "bestsellers",
-        });
-        if (format !== "all") params.set("format", format);
-        const result = await apiFetch<{ data?: Record<string, unknown>[] }>(`/books?${params.toString()}`);
-        return (result.data ?? []).map(normalizeBook);
-      } catch (err) {
-        console.warn("[bestsellersQuery] Fallback to empty list:", err);
-        return [];
-      }
-    },
-    staleTime: 5 * 60 * 1000,
-  });
-}
-
 export function authorBooksSortedQuery(
   authorName: string,
   sort: BookSortOption = "rating",
@@ -263,8 +220,6 @@ export function popularAuthorsQuery(limit = 12) {
 
 function emptyAmazonRecs(alsoBoughtFilter: string): AmazonRecsResponse {
   return {
-    frequently_bought_together: { books: [], total_price: 0 },
-    customers_also_viewed: [],
     customers_also_bought: {
       filter: alsoBoughtFilter,
       available_filters: [],
@@ -276,7 +231,7 @@ function emptyAmazonRecs(alsoBoughtFilter: string): AmazonRecsResponse {
 
 export function amazonRecsQuery(
   bookId: string,
-  alsoBoughtFilter = "similar",
+  alsoBoughtFilter = "",
   limit = 24,
 ) {
   const safeLimit = Math.min(24, Math.max(1, limit));
@@ -290,25 +245,17 @@ export function amazonRecsQuery(
           also_bought_filter: alsoBoughtFilter,
           limit: String(safeLimit),
         });
-        const raw = await apiFetch<Record<string, unknown>>(
+        // The list depends on the viewer's languages (saved profile or browser), which
+        // the server render does not know: fetch it in the browser only.
+        if (typeof window === "undefined") return emptyAmazonRecs(alsoBoughtFilter);
+        const url = getApiUrl(
           `/books/${encodeURIComponent(bookId)}/amazon-recs?${params.toString()}`,
         );
-
-        const fbtRaw =
-          raw["frequently_bought_together"] && typeof raw["frequently_bought_together"] === "object"
-            ? (raw["frequently_bought_together"] as Record<string, unknown>)
-            : {};
-        const fbtBooks = Array.isArray(fbtRaw["books"])
-          ? fbtRaw["books"]
-              .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
-              .map(normalizeBook)
-          : [];
-
-        const alsoViewed = Array.isArray(raw["customers_also_viewed"])
-          ? raw["customers_also_viewed"]
-              .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
-              .map(normalizeBook)
-          : [];
+        let res = await authFetch(url);
+        // authFetch drops a session it cannot refresh; retry once as a guest.
+        if (res.status === 401) res = await authFetch(url);
+        if (!res.ok) throw new Error(`API error ${res.status}: ${url}`);
+        const raw = (await res.json()) as Record<string, unknown>;
 
         const alsoBoughtRaw =
           raw["customers_also_bought"] && typeof raw["customers_also_bought"] === "object"
@@ -336,11 +283,6 @@ export function amazonRecsQuery(
           : [];
 
         return {
-          frequently_bought_together: {
-            books: fbtBooks,
-            total_price: Number(fbtRaw["total_price"] ?? 0),
-          },
-          customers_also_viewed: alsoViewed,
           customers_also_bought: {
             filter: String(alsoBoughtRaw["filter"] ?? alsoBoughtFilter),
             available_filters: availableFilters,
@@ -355,4 +297,109 @@ export function amazonRecsQuery(
     },
     staleTime: 3 * 60 * 1000,
   });
+}
+
+const DEPTH2_CHILD_LIMIT = 4;
+/** Roots already expanded to hop-2 this tab session (dedupe repeat hover). */
+const depth2Started = new Set<string>();
+
+/** Seed PDP bookQuery from a Book already on a card/recs list (skips full-page skeleton). */
+export function seedBookDetailCache(qc: QueryClient, book: Book): void {
+  const id = String(book.id ?? "").trim();
+  if (!id) return;
+  const key = bookQuery(id).queryKey;
+  if (qc.getQueryData(key)) return;
+  const tags = book.tags ?? [];
+  qc.setQueryData(key, {
+    book,
+    categories: tags.map((tag) => ({
+      name: tag,
+      slug: tag.toLowerCase().replace(/\s+/g, "-"),
+    })),
+  });
+}
+
+/** Warm PDP detail + default also-bought + similar queries before navigation. */
+export function prefetchPdpQueries(qc: QueryClient, bookId: string): void {
+  const id = bookId.trim();
+  if (!id) return;
+  void qc.prefetchQuery(bookQuery(id));
+  void qc.prefetchQuery(amazonRecsQuery(id, "similar", 24));
+  void qc.prefetchQuery(similarBooksQuery(id));
+}
+
+/** Seed detail cache for related books, then hop-1 prefetch each (capped). */
+export function warmRelatedBookDetails(
+  qc: QueryClient,
+  books: Book[],
+  opts?: { limit?: number; excludeId?: string },
+): void {
+  const limit = opts?.limit ?? DEPTH2_CHILD_LIMIT;
+  const exclude = String(opts?.excludeId ?? "").trim();
+  const seen = new Set<string>(exclude ? [exclude] : []);
+  let n = 0;
+  for (const book of books) {
+    if (n >= limit) break;
+    const id = String(book.id ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    n += 1;
+    seedBookDetailCache(qc, book);
+    prefetchPdpQueries(qc, id);
+  }
+}
+
+function collectDepth2ChildIds(
+  rootId: string,
+  amazon: AmazonRecsResponse | undefined,
+  similar: Book[] | undefined,
+): string[] {
+  const seen = new Set<string>([rootId]);
+  const out: string[] = [];
+  const push = (raw: unknown) => {
+    if (out.length >= DEPTH2_CHILD_LIMIT) return;
+    const id = String(raw ?? "").trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+
+  for (const book of amazon?.customers_also_bought?.books ?? []) push(book.id);
+  for (const book of similar ?? []) push(book.id);
+  return out;
+}
+
+/**
+ * Hop-1 for A, then hop-1-only prefetch for up to 4 related books (no hop-3).
+ * Intended for hover/focus intent — not viewport-wide expansion.
+ */
+export function prefetchPdpQueriesDepth2(qc: QueryClient, bookId: string): void {
+  const id = bookId.trim();
+  if (!id || depth2Started.has(id)) return;
+  depth2Started.add(id);
+
+  void (async () => {
+    const bookOpts = bookQuery(id);
+    const amazonOpts = amazonRecsQuery(id, "similar", 24);
+    const similarOpts = similarBooksQuery(id);
+    await Promise.all([
+      qc.prefetchQuery(bookOpts),
+      qc.prefetchQuery(amazonOpts),
+      qc.prefetchQuery(similarOpts),
+    ]);
+    const amazon = qc.getQueryData<AmazonRecsResponse>(amazonOpts.queryKey);
+    const similar = qc.getQueryData<Book[]>(similarOpts.queryKey);
+    const relatedBooks: Book[] = [
+      ...(amazon?.customers_also_bought?.books ?? []),
+      ...(similar ?? []),
+    ];
+    // Prefer seeding from full Book objects so A→B skips the detail skeleton.
+    if (relatedBooks.length > 0) {
+      warmRelatedBookDetails(qc, relatedBooks, { limit: DEPTH2_CHILD_LIMIT, excludeId: id });
+      return;
+    }
+    for (const childId of collectDepth2ChildIds(id, amazon, similar)) {
+      prefetchPdpQueries(qc, childId);
+    }
+  })();
 }

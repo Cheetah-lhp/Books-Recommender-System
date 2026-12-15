@@ -40,6 +40,23 @@ export function getOrCreateSessionId(): string {
   }
 }
 
+export function recordMediumEvent(bookId: string | number | undefined): void {
+  if (typeof window === "undefined") return;
+  const normalizedId = bookId != null ? String(bookId).trim() : "";
+  if (!normalizedId) return;
+  const sessionId = getOrCreateSessionId();
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (sessionId) headers["X-Session-ID"] = sessionId;
+  void authFetch("/api/recommendations/events/medium", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ book_id: normalizedId }),
+    signal: AbortSignal.timeout(3000),
+  }).catch(() => {
+    /* non-blocking telemetry */
+  });
+}
+
 export function useRecordBookView(bookId: string | undefined) {
   const qc = useQueryClient();
   const recordedRef = useRef<string | null>(null);
@@ -83,10 +100,10 @@ export function useBrowsingHistory(limit = 12) {
         const sessionId = getOrCreateSessionId();
         const headers: Record<string, string> = {};
         if (sessionId) headers["X-Session-ID"] = sessionId;
-        const res = await authFetch(
-          `/api/recommendations/browsing-history?limit=${safeLimit}`,
-          { headers },
-        );
+        const url = `/api/recommendations/browsing-history?limit=${safeLimit}`;
+        let res = await authFetch(url, { headers });
+        // authFetch drops a session it cannot refresh; retry once as a guest.
+        if (res.status === 401) res = await authFetch(url, { headers });
         if (!res.ok) {
           return { keep_browsing: [], inspired_by_history: [] };
         }
@@ -120,7 +137,7 @@ export type SessionRecommendations = {
 const EMPTY_SESSION_RECS: SessionRecommendations = { books: [], mode: "empty", degraded: false };
 
 /**
- * "Next in your session": Co-visitation + SASRec (RRF) over the ordered events the backend logged.
+ * "You might like": session hybrid model over the ordered events the backend logged.
  * Returns an empty list (never throws) when the session is empty or the model is unavailable.
  */
 export function useSessionRecommendations(limit = 20) {
@@ -133,12 +150,15 @@ export function useSessionRecommendations(limit = 20) {
         const sessionId = getOrCreateSessionId();
         const headers: Record<string, string> = { "content-type": "application/json" };
         if (sessionId) headers["X-Session-ID"] = sessionId;
-        const res = await authFetch("/api/recommendations/session", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ limit: safeLimit }),
-          signal: AbortSignal.timeout(6000),
-        });
+        const request = () =>
+          authFetch("/api/recommendations/session", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ limit: safeLimit }),
+            signal: AbortSignal.timeout(6000),
+          });
+        let res = await request();
+        if (res.status === 401) res = await request();
         if (!res.ok) return EMPTY_SESSION_RECS;
         const raw = (await res.json()) as {
           books?: unknown;
@@ -168,7 +188,7 @@ export function useSessionRecommendations(limit = 20) {
 
 export function useAmazonRecs(
   bookId: string,
-  alsoBoughtFilter = "similar",
+  alsoBoughtFilter = "",
   limit = 24,
 ) {
   return useQuery(amazonRecsQuery(bookId, alsoBoughtFilter, limit));
@@ -279,6 +299,10 @@ export function useSaveRecommendationProfile(userId: string | null) {
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["recommendation-profile", userId] });
+      // Related products follow the saved reading languages.
+      void qc.invalidateQueries({ queryKey: ["books", "amazon-recs"] });
+      void qc.invalidateQueries({ queryKey: ["browsing-history"] });
+      void qc.invalidateQueries({ queryKey: ["session-recs"] });
       // Warm the next For You fetch instead of forcing a refetch storm.
       if (userId) {
         void qc.prefetchQuery({

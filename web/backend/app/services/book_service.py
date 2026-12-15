@@ -225,6 +225,15 @@ def format_book(row: Any) -> dict[str, Any]:
         b["tags"] = tags_raw
     else:
         b["tags"] = []
+
+    authors_raw = b.get("authors")
+    if isinstance(authors_raw, list):
+        b["authors"] = [str(a) for a in authors_raw if a]
+    elif authors_raw is None:
+        b["authors"] = []
+    else:
+        b["authors"] = [str(authors_raw)]
+
     return b
 
 

@@ -54,11 +54,11 @@ class Settings(BaseSettings):
     ML_API_KEY: str = ""
     ML_RECOMMEND_TIMEOUT_SECONDS: float = 3.0
 
-    # Session recommender (Co-visitation + SASRec, RRF). SESSION_GAP_HOURS must equal the
+    # "You might like" row (session hybrid model). SESSION_GAP_HOURS must equal the
     # model bundle's `session_gap_hours` (the model /health exposes it; mismatch is logged).
-    SESSION_GAP_HOURS: float = 168.0
-    SESSION_MAX_EVENTS: int = 30
-    SESSION_EVENT_RETENTION_DAYS: int = 30
+    SESSION_GAP_HOURS: float = 720.0
+    SESSION_MAX_EVENTS: int = 50
+    SESSION_EVENT_RETENTION_DAYS: int = 180
     SESSION_RECOMMENDATION_CACHE_TTL_SECONDS: int = 300
     ML_SESSION_TIMEOUT_SECONDS: float = 2.5
 

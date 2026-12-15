@@ -108,6 +108,7 @@ NGINX_PORT="$(read_env_var NGINX_PORT 8090)"
 PREWARM_ENABLED="$(read_env_var PREWARM_ENABLED 1)"
 PREWARM_LIMIT="$(read_env_var PREWARM_LIMIT 300)"
 PREWARM_CONCURRENCY="$(read_env_var PREWARM_CONCURRENCY 1)"
+PREWARM_RELATED_LIMIT="$(read_env_var PREWARM_RELATED_LIMIT 600)"
 
 # Tim Windows node.exe
 WIN_NODE=""
@@ -261,9 +262,9 @@ echo "- Backend:              http://127.0.0.1:${BACKEND_PORT}"
 echo "- API Docs:             http://127.0.0.1:${BACKEND_PORT}/docs"
 if command -v curl >/dev/null 2>&1; then
     if curl --connect-timeout 2 -m 5 -fsS "http://127.0.0.1:${RECOMMENDER_PORT:-8001}/health" 2>/dev/null | grep -q '"session_ready": *true'; then
-        echo "- Session hybrid:       READY (Co-visitation + SASRec)"
+        echo "- Session hybrid:       READY (LightGBM: Co-visitation + SASRec + BERT4Rec)"
     else
-        echo "- Session hybrid:       chua co model/session_assets (hang 'Next in your session' se an)"
+        echo "- Session hybrid:       chua co model/session_assets (hang 'You might like' se an)"
     fi
 fi
 echo ""
@@ -288,8 +289,11 @@ case "$PREWARM_ENABLED" in
         if ! printf '%s' "$PREWARM_CONCURRENCY" | grep -qE '^[0-9]+$' || [ "$PREWARM_CONCURRENCY" -lt 1 ]; then
             PREWARM_CONCURRENCY=1
         fi
-        echo "[prewarm] Dang lam am Redis cache o nen (limit=$PREWARM_LIMIT concurrency=$PREWARM_CONCURRENCY)..."
-        "${COMPOSE_CMD[@]}" exec -d backend python scripts/prewarm_cache.py --limit "$PREWARM_LIMIT" --concurrency "$PREWARM_CONCURRENCY" < /dev/null > /dev/null 2>&1 \
+        if ! printf '%s' "$PREWARM_RELATED_LIMIT" | grep -qE '^[0-9]+$' || [ "$PREWARM_RELATED_LIMIT" -lt 0 ]; then
+            PREWARM_RELATED_LIMIT=600
+        fi
+        echo "[prewarm] Dang lam am Redis cache o nen (limit=$PREWARM_LIMIT concurrency=$PREWARM_CONCURRENCY related_limit=$PREWARM_RELATED_LIMIT)..."
+        "${COMPOSE_CMD[@]}" exec -d backend python scripts/prewarm_cache.py --limit "$PREWARM_LIMIT" --concurrency "$PREWARM_CONCURRENCY" --related-limit "$PREWARM_RELATED_LIMIT" < /dev/null > /dev/null 2>&1 \
             || echo "[prewarm] Canh bao: khong khoi dong duoc tien trinh pre-warm (web van chay binh thuong)."
         ;;
 esac

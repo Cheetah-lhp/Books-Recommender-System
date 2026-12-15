@@ -3,7 +3,7 @@ import { useI18n } from "@/lib/i18n";
 import { useSessionRecommendations } from "@/lib/recommend";
 
 /**
- * "Next in your session" row. Renders nothing until the backend has at least one session event
+ * "You might like" row (session model). Renders nothing until the backend has at least one session event
  * and the session model returned books, so cold visitors and model outages leave the page unchanged.
  */
 export function NextInSession({ className }: { className?: string }) {

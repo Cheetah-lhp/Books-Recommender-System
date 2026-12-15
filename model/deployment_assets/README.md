@@ -8,7 +8,9 @@ Books-Recommender-System/
   model/deployment_assets/retrain-v2-serving.tar.gz
 ```
 
-Giữ nguyên file nén, không giải nén thủ công và không đổi bundle `remote-demo`.
+Nếu đã giải nén sẵn thì đặt thư mục ở `model/deployment_assets/retrain-serving/serving/`
+(trong đó có `manifest.json` và 5 thư mục Parquet), không cần nén lại. Khi có cả hai,
+file `.tar.gz` được ưu tiên. Không đổi bundle `remote-demo`.
 Code chỉ giải nén ở lần chạy đầu vào Docker volume `recommender_artifacts`,
 kiểm tra manifest và Parquet, lưu SHA256 để các lượt sau tái sử dụng đúng file.
 File trong thư mục này bị Git và Docker build context bỏ qua; được mount chỉ đọc.

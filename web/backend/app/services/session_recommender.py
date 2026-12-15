@@ -1,6 +1,7 @@
 """Session recommender adapter: ordered event log (MySQL) -> model service -> catalog books.
 
 The web stores an ORDERED log in ``session_events`` (not the aggregated ``browsing_history``).
+For logged-in readers their reviews (the only other timestamped signal) are merged into it.
 Sessionization mirrors training: walk backwards from the newest event while consecutive events
 are at most ``SESSION_GAP_HOURS`` apart, and require the newest event to be that recent as well.
 Wire format with the model is ``book_id_csv`` (= ``books.goodreads_id``); web ids are translated here.
@@ -15,7 +16,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import delete, desc, or_, select, union_all
+from sqlalchemy import delete, desc, func, or_, select, union_all
 from sqlalchemy.orm import Session
 
 import app.repositories.book_repo as repo
@@ -28,7 +29,8 @@ from app.services.swr import swr_or_compute
 
 logger = logging.getLogger(__name__)
 
-EVENT_TYPES = {"weak", "strong"}
+EVENT_TYPES = {"weak", "medium", "strong"}
+DEBOUNCE_TYPES = {"weak", "medium"}
 DEBOUNCE_SECONDS = 30
 _PURGE_INTERVAL_SECONDS = 3600.0
 _last_purge = 0.0
@@ -87,10 +89,10 @@ def append_event(
     if not bid or owner is None:
         return False
     clock = now or _now()
-    if kind == "weak":
+    if kind in DEBOUNCE_TYPES:
         last = (
             db.query(SessionEvent)
-            .filter(owner, SessionEvent.book_id == bid, SessionEvent.event_type == "weak")
+            .filter(owner, SessionEvent.book_id == bid, SessionEvent.event_type == kind)
             .order_by(desc(SessionEvent.created_at), desc(SessionEvent.id))
             .first()
         )
@@ -104,6 +106,36 @@ def append_event(
     return True
 
 
+def _review_events(
+    db: Session, user_id: str, since: datetime, limit: int
+) -> list[tuple[datetime, str, str]]:
+    rows = db.execute(
+        select(Review.created_at, Review.book_id, Review.rating)
+        .where(Review.user_id == user_id, Review.created_at >= since)
+        .order_by(desc(Review.created_at))
+        .limit(limit)
+    ).all()
+    return [
+        (_aware(when), str(book_id), "strong" if (rating or 0) >= 5 else "medium")
+        for when, book_id, rating in rows
+        if when is not None
+    ]
+
+
+def history_size(db: Session, user_id: Optional[str], session_id: Optional[str]) -> int:
+    """Distinct books in the reader's whole retained history (the model's ``hist_len``)."""
+    uid = _clean(user_id)
+    owner = _owner_filter(uid, _clean(session_id))
+    if owner is None:
+        return 0
+    books = select(SessionEvent.book_id).where(owner)
+    if uid:
+        books = books.union(select(Review.book_id).where(Review.user_id == uid))
+    else:
+        books = books.distinct()
+    return int(db.execute(select(func.count()).select_from(books.subquery())).scalar() or 0)
+
+
 def load_sequence(
     db: Session,
     user_id: Optional[str],
@@ -111,8 +143,11 @@ def load_sequence(
     now: Optional[datetime] = None,
     gap_hours: Optional[float] = None,
     max_events: Optional[int] = None,
-) -> list[dict[str, str]]:
-    """Current session as ``[{book_id, event_type}]`` in chronological order (newest last)."""
+) -> list[dict[str, Any]]:
+    """Recent reading chain as ``[{book_id, event_type, ts}]``, oldest first.
+
+    One entry per book (its first occurrence, as in training); empty when the newest event is
+    older than the gap."""
     owner = _owner_filter(_clean(user_id), _clean(session_id))
     if owner is None:
         return []
@@ -123,20 +158,25 @@ def load_sequence(
         db.query(SessionEvent)
         .filter(owner, SessionEvent.created_at >= clock - gap * 20)
         .order_by(desc(SessionEvent.created_at), desc(SessionEvent.id))
-        .limit(limit * 4)
+        .limit(limit * 8)
         .all()
     )
-    if not rows or clock - _aware(rows[0].created_at) > gap:
+    events = [(_aware(r.created_at), r.book_id, r.event_type) for r in rows]
+    uid = _clean(user_id)
+    if uid:
+        events += _review_events(db, uid, clock - gap * 20, limit * 2)
+        events.sort(key=lambda e: e[0], reverse=True)
+    if not events or clock - events[0][0] > gap:
         return []
-    chain: list[SessionEvent] = [rows[0]]
-    for row in rows[1:]:
-        if _aware(chain[-1].created_at) - _aware(row.created_at) > gap:
+    chain = [events[0]]
+    for event in events[1:]:
+        if chain[-1][0] - event[0] > gap:
             break
-        chain.append(row)
-        if len(chain) >= limit:
-            break
-    chain.reverse()
-    return [{"book_id": r.book_id, "event_type": r.event_type} for r in chain]
+        chain.append(event)
+    first: dict[str, dict[str, Any]] = {}
+    for when, book_id, kind in reversed(chain):
+        first.setdefault(book_id, {"book_id": book_id, "event_type": kind, "ts": when.timestamp()})
+    return list(first.values())[-limit:]
 
 
 def _csv_map(web_ids: list[str]) -> dict[str, str]:
@@ -203,23 +243,26 @@ def _hydrate(model_books: list[dict[str, Any]], exclude_web_ids: set[str], limit
     return books
 
 
-def _cache_key(sequence: list[dict[str, str]], excluded: list[str], limit: int) -> str:
-    payload = json.dumps([sequence, sorted(excluded), limit], sort_keys=True)
+def _cache_key(
+    sequence: list[dict[str, Any]], excluded: list[str], limit: int, hist_total: int
+) -> str:
+    payload = json.dumps([sequence, sorted(excluded), limit, hist_total], sort_keys=True)
     return f"session-rec:{hashlib.sha256(payload.encode()).hexdigest()[:20]}"
 
 
 def _compute_session_payload(
     db: Session,
-    sequence: list[dict[str, str]],
+    sequence: list[dict[str, Any]],
     excluded_web: list[str],
     safe_limit: int,
     meta: dict[str, Any],
+    hist_total: int,
 ) -> dict[str, Any]:
     """Model call + hydration for one captured sequence (no caching)."""
     global _ml_down_until, _gap_warned
     id_map = _csv_map([e["book_id"] for e in sequence] + excluded_web)
     events = [
-        {"book_id": id_map[e["book_id"]], "event_type": e["event_type"]}
+        {"book_id": id_map[e["book_id"]], "event_type": e["event_type"], "ts": e["ts"]}
         for e in sequence
         if e["book_id"] in id_map
     ]
@@ -233,6 +276,7 @@ def _compute_session_payload(
             "events": events,
             "exclude": [id_map[w] for w in excluded_web if w in id_map],
             "limit": max(40, safe_limit * 2),
+            "hist_total": hist_total,
         }
     )
     if not response or not isinstance(response.get("books"), list):
@@ -254,7 +298,7 @@ def _compute_session_payload(
         "books": books,
         "meta": {
             "sequence_length": len(sequence),
-            "mode": response.get("mode", "hybrid"),
+            "mode": response.get("mode", "stacking"),
             "degraded": bool(response.get("degraded", False)),
             "run_id": response.get("run_id"),
         },
@@ -262,16 +306,19 @@ def _compute_session_payload(
 
 
 def _fresh_session_payload(
-    sequence: list[dict[str, str]],
+    sequence: list[dict[str, Any]],
     excluded_web: list[str],
     safe_limit: int,
     meta: dict[str, Any],
+    hist_total: int,
 ) -> dict[str, Any]:
     from app.db.session import SessionLocal
 
     fresh_db = SessionLocal()
     try:
-        return _compute_session_payload(fresh_db, sequence, excluded_web, safe_limit, meta)
+        return _compute_session_payload(
+            fresh_db, sequence, excluded_web, safe_limit, meta, hist_total
+        )
     finally:
         fresh_db.close()
 
@@ -292,16 +339,21 @@ def recommend_for_session(
 
     excluded_web = _excluded_web_ids(db, _clean(user_id))
     # Key on web ids before the csv_map round-trip: same sequence => same result.
-    key = _cache_key(sequence, excluded_web, safe_limit)
+    hist_total = history_size(db, user_id, session_id)
+    key = _cache_key(sequence, excluded_web, safe_limit, hist_total)
     hard_ttl = int(settings.SESSION_RECOMMENDATION_CACHE_TTL_SECONDS or 0)
     if hard_ttl <= 0:
-        return _compute_session_payload(db, sequence, excluded_web, safe_limit, meta)
+        return _compute_session_payload(db, sequence, excluded_web, safe_limit, meta, hist_total)
     payload, _state = swr_or_compute(
         key,
-        lambda: _compute_session_payload(db, sequence, excluded_web, safe_limit, meta),
+        lambda: _compute_session_payload(
+            db, sequence, excluded_web, safe_limit, meta, hist_total
+        ),
         soft_seconds=min(settings.SESSION_SWR_SOFT_SECONDS, max(1, hard_ttl // 2)),
         hard_ttl=hard_ttl,
         is_valid=lambda p: isinstance(p, dict) and bool(p.get("books")),
-        background_compute=lambda: _fresh_session_payload(sequence, excluded_web, safe_limit, meta),
+        background_compute=lambda: _fresh_session_payload(
+            sequence, excluded_web, safe_limit, meta, hist_total
+        ),
     )
     return payload

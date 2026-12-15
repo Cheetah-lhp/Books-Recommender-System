@@ -1,3 +1,4 @@
+import { splitAuthorNames } from "./authors";
 import type { Book, BookFormatName, BookFormatOption } from "./types";
 
 function round2(val: number): number {
@@ -141,10 +142,17 @@ export function normalizeBook(raw: Record<string, unknown>): Book {
       ? round2(rawListPrice)
       : round2(price * 1.25);
 
+  const authorName = String(raw["author_name"] ?? "");
+  const authorsFromApi = Array.isArray(raw["authors"])
+    ? raw["authors"].map((a) => String(a).trim()).filter((a) => a.length > 0)
+    : [];
+  const authors = authorsFromApi.length > 0 ? authorsFromApi : splitAuthorNames(authorName);
+
   return {
     id,
     title: String(raw["title"] ?? ""),
-    author_name: String(raw["author_name"] ?? ""),
+    author_name: authorName,
+    authors,
     description: raw["description"] != null ? String(raw["description"]) : null,
     cover_url: raw["cover_url"] != null ? String(raw["cover_url"]) : null,
     isbn: raw["isbn"] != null ? String(raw["isbn"]) : null,

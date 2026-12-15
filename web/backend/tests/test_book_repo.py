@@ -155,6 +155,7 @@ def test_full_schema_book_repo_queries():
         assert zero["id"] == 0
         assert zero["goodreads_id"] == 0
         assert zero["author_name"] == "Alice Writer, Bob Illustrator"
+        assert zero["authors"] == ["Alice Writer", "Bob Illustrator"]
         assert zero["tags"] == ["fantasy, paranormal", "fiction"]
         assert format_book(zero)["tags"] == ["fantasy, paranormal", "fiction"]
 
@@ -173,6 +174,11 @@ def test_full_schema_book_repo_queries():
 
         search_res = book_repo.search_books(conn, "sqlite", "Clarke", limit=5)
         assert [r["id"] for r in search_res] == [20]
+
+        clarke = book_repo.get_book_by_id(conn, "sqlite", 20)
+        assert clarke is not None
+        assert clarke["authors"] == ["Arthur Clarke"]
+        assert clarke["author_name"] == "Arthur Clarke"
 
         trending = book_repo.get_trending_books(conn, "sqlite", limit=2)
         assert [r["id"] for r in trending] == [10, 0]

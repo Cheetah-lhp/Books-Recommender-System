@@ -535,7 +535,7 @@ class DemoRecommender:
                 if content[i] > 0
                 else "Popular with readers in the training sample."
             )
-            _, chosen_lang = self._select_edition(pos, display_langs)
+            edition_id, chosen_lang = self._select_edition(pos, display_langs)
             entry = {
                 "id": candidates[i][0],
                 "score": float(scores[i]),
@@ -544,6 +544,9 @@ class DemoRecommender:
             }
             if chosen_lang:
                 entry["language"] = chosen_lang
+            # Source edition written in ``language`` (same namespace as book_id_csv).
+            if edition_id is not None:
+                entry["edition_id"] = str(edition_id)
             books.append(entry)
         return {
             "books": books,

@@ -3,7 +3,9 @@
  */
 
 export const BACKEND_URL =
-  (typeof process !== "undefined" ? process.env["VITE_API_URL"] : undefined) ||
+  (typeof process !== "undefined"
+    ? process.env["API_BASE"] || process.env["VITE_API_URL"]
+    : undefined) ||
   "http://127.0.0.1:8000";
 
 export function getApiUrl(path: string): string {

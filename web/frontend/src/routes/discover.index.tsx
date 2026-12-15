@@ -11,9 +11,8 @@ import { Rating } from "@/components/readora/Rating";
 import { Button } from "@/components/ui/button";
 import {
   availableLanguagesQuery,
-  bestsellersQuery,
+  topRatedQuery,
   booksFilteredPageQuery,
-  newReleasesQuery,
 } from "@/features/books/queries";
 import { myReviewsQuery } from "@/features/reviews/queries";
 import { useAuth } from "@/lib/auth";
@@ -59,12 +58,7 @@ function DiscoverPage() {
   );
 
   const { data: browsingHistory } = useBrowsingHistory(12);
-  const { data: newReleases = [], isLoading: newReleasesLoading } = useQuery(
-    newReleasesQuery(15, "all"),
-  );
-  const { data: bestsellers = [], isLoading: bestsellersLoading } = useQuery(
-    bestsellersQuery(15, "all"),
-  );
+  const { data: topRated = [], isLoading: topRatedLoading } = useQuery(topRatedQuery);
   const { data: popularAuthors = [], isLoading: authorsLoading } = usePopularAuthors(10);
 
   const {
@@ -76,7 +70,7 @@ function DiscoverPage() {
       page,
       limit: pageSize,
       format: "all",
-      sort: "rating",
+      sort: "bayesian",
       language: tempLanguage || undefined,
     }),
     placeholderData: keepPreviousData,
@@ -201,37 +195,29 @@ function DiscoverPage() {
 
       <NextInSession className="mb-8" />
 
-      {/* Keep Browsing & Inspired by browsing history */}
-      {keepBrowsing.length > 0 ? (
-        <div className="mb-8">
-          <BookCarousel title={t("store.keepBrowsing")} books={keepBrowsing} />
-        </div>
-      ) : null}
-
+      {/* Inspired by browsing history */}
       {inspiredByHistory.length > 0 ? (
         <div className="mb-8">
           <BookCarousel title={t("store.inspiredByHistory")} books={inspiredByHistory} />
         </div>
       ) : null}
 
-      {/* What everyone's reading — New releases */}
-      <div className="mb-8">
-        <BookCarousel
-          title={t("store.newReleases")}
-          books={newReleases}
-          isLoading={newReleasesLoading}
-        />
-      </div>
-
-      {/* Best sellers */}
+      {/* Top rated (weighted rating) */}
       <div className="mb-8">
         <BookCarousel
           title={t("store.bestSellers")}
-          books={bestsellers}
-          isLoading={bestsellersLoading}
+          books={topRated}
+          isLoading={topRatedLoading}
           seeMoreTo="/top-rated"
         />
       </div>
+
+      {/* Keep Browsing */}
+      {keepBrowsing.length > 0 ? (
+        <div className="mb-8">
+          <BookCarousel title={t("store.keepBrowsing")} books={keepBrowsing} />
+        </div>
+      ) : null}
 
       {/* Popular authors & series */}
       <section className="mb-10">
@@ -337,7 +323,7 @@ function DiscoverPage() {
       <section ref={allBooksRef} className="mt-10 scroll-mt-20">
         <SectionHeader
           title={t("discover.allBooks")}
-          subtitle={bookPage ? `${bookPage.total.toLocaleString()} books in the catalog` : "Browse the full catalog"}
+          subtitle={bookPage && !tempLanguage ? `${bookPage.total.toLocaleString()} books in the catalog` : "Browse the full catalog"}
         />
         {booksLoading && !bookPage ? (
           <p className="text-sm text-muted-foreground">Loading books…</p>

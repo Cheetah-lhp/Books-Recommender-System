@@ -15,6 +15,7 @@ class Book(BaseModel):
     goodreads_id: Optional[int] = None
     title: str
     author_name: str
+    authors: List[str] = []
     description: Optional[str] = None
     cover_url: Optional[str] = None
     isbn: Optional[str] = None
@@ -91,11 +92,6 @@ class AmazonRecFilterOption(BaseModel):
     label: str
 
 
-class FrequentlyBoughtTogetherSection(BaseModel):
-    books: List[Book] = []
-    total_price: float = 0.0
-
-
 class CustomersAlsoBoughtSection(BaseModel):
     filter: str = "similar"
     available_filters: List[AmazonRecFilterOption] = []
@@ -103,7 +99,5 @@ class CustomersAlsoBoughtSection(BaseModel):
 
 
 class AmazonRecsResponse(BaseModel):
-    frequently_bought_together: FrequentlyBoughtTogetherSection
-    customers_also_viewed: List[Book] = []
     customers_also_bought: CustomersAlsoBoughtSection
     related_products: List[Book] = []

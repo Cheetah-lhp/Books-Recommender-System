@@ -61,8 +61,10 @@
   --color-sidebar-ring: var(--sidebar-ring);
   --shadow-card: 0 1px 2px oklch(0.29 0.077 21 / 6%), 0 8px 24px -12px oklch(0.29 0.077 21 / 18%);
   --shadow-float: 0 12px 40px -12px oklch(0.29 0.077 21 / 35%);
-  --font-display: "Playfair Display", ui-serif, Georgia, serif;
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  /* Neither Latin face has Arabic glyphs; Cairo (loaded in __root) covers them, so Arabic
+     book titles and reviews render in one consistent face instead of a random system font. */
+  --font-display: "Playfair Display", "Cairo", ui-serif, Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", "Cairo", ui-sans-serif, system-ui, sans-serif;
 }
 
 :root {
@@ -216,4 +218,10 @@
     color-mix(in oklab, var(--gold) 28%, transparent),
     transparent 62%
   );
+}
+
+/* Skip layout/paint for deep below-the-fold PDP blocks until near viewport. */
+@utility below-fold {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 500px;
 }
