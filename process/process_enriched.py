@@ -202,7 +202,7 @@ if not out_done('genres'):
         col('book_id'),
         explode('genres_map')
     ).withColumnRenamed('key', 'genres').withColumnRenamed('value', 'votes')
-    df_genres = df_genres.filter(col('votes').isNotNull())
+    df_genres = df_genres.filter(col('votes').isNotNull() & (col('votes') > 0))
     save_to_parquet(df_genres, 'genres', partitions=8)
     logging.info("Đã xử lý xong genres")
 

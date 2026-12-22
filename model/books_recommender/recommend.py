@@ -21,10 +21,15 @@ def _genre_candidates(spark, run_dir: Path, user_id: int, genres: list[str], lim
     normalized = [re.sub(r"[^\w]+", "_", value.lower()).strip("_") for value in genres]
     tags = [f"genre:{value}" for value in normalized if value]
     index = spark.read.parquet(str(run_dir / "models" / "content" / "tag_index"))
+    weight_expr = (
+        F.coalesce(F.col("tag_weight").cast("double"), F.lit(1.0))
+        if "tag_weight" in index.columns
+        else F.lit(1.0)
+    )
     candidates = (
         index.filter(F.col("tag").isin(tags))
         .groupBy("item_idx")
-        .agg(F.sum(1.0 / F.col("rank")).alias("score"))
+        .agg(F.sum(weight_expr / F.col("rank")).alias("score"))
         .withColumn("user_id", F.lit(int(user_id)))
     )
     ranking = Window.partitionBy("user_id").orderBy(F.desc("score"), F.asc("item_idx"))

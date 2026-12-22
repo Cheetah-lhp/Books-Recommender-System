@@ -81,10 +81,24 @@ class SessionHybridRecommender:
             "log_pop_interactions": column("log_pop_interactions", 0),
             "n_editions": column("n_editions", 0),
         }
+        genre_vec_cols = sorted(
+            [c for c in items.columns if c.startswith("genre_w") and c[7:].isdigit()],
+            key=lambda c: int(c[7:]),
+        )
+        if genre_vec_cols:
+            raw_mat = items[genre_vec_cols].to_numpy(np.float32)
+            norms = np.linalg.norm(raw_mat, axis=1, keepdims=True)
+            normed = np.where(norms > 1e-12, raw_mat / np.maximum(norms, 1e-12), 0.0).astype(
+                np.float32
+            )
+            self.item_table["genre_vec"] = np.vstack(
+                [np.zeros((1, len(genre_vec_cols)), np.float32), normed]
+            )
         self.weights = sp.load_npz(bundle / "covis.npz").tocsr()
 
         self.models: dict[str, Any] = {}
         self.ranker = None
+        self._ranker_feats: list[str] = list(F.FEATS)
         self.errors: dict[str, str] = {}
         self._matrix = None
         self._ranker_lock = threading.Lock()
@@ -127,8 +141,10 @@ class SessionHybridRecommender:
             import lightgbm as lgb
 
             ranker = lgb.Booster(model_file=str(path))
-            if ranker.feature_name() != F.FEATS:
+            ranker_feats = list(ranker.feature_name())
+            if ranker_feats not in (list(F.FEATS), list(F.LEGACY_FEATS)):
                 raise ValueError("ranker.txt was trained on a different feature list")
+            self._ranker_feats = ranker_feats
             self.ranker = ranker
         except Exception as error:
             self.errors["ranker"] = f"{type(error).__name__}: {error}"
@@ -231,7 +247,16 @@ class SessionHybridRecommender:
         matrix = None
         if mode == "stacking":
             matrix = F.feature_matrix(
-                pool, covis, seq_scores, history, hist_len, last_gap_h, self.item_table, self.last_n
+                pool,
+                covis,
+                seq_scores,
+                history,
+                hist_len,
+                last_gap_h,
+                self.item_table,
+                self.last_n,
+                decay=self.decay,
+                feat_names=self._ranker_feats,
             )
             try:
                 with self._ranker_lock:

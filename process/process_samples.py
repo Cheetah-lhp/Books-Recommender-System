@@ -174,7 +174,7 @@ df_genres = df_genres.select(
     col('book_id'),
     explode('genres_map')
 ).withColumnRenamed('key', 'genres').withColumnRenamed('value', 'votes')
-df_genres = df_genres.filter(col('votes').isNotNull())
+df_genres = df_genres.filter(col('votes').isNotNull() & (col('votes') > 0))
 
 df_genres.write.mode('overwrite').parquet(str(OUTPUT_DIR / 'genres'))
 

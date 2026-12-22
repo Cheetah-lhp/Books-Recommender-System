@@ -15,6 +15,9 @@ data:
   sample_users: 3000
   min_user_positives: 5
   split_strategy: per_user
+  genre_min_share: 0.05
+  genre_smoothing_votes: 10.0
+  genre_popularity_min_share: 0.15
 models:
   popularity: {top_n: 500}
   item_item: {max_history: 100, min_cooccurrence: 5, top_n: 100}

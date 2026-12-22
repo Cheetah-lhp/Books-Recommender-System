@@ -30,6 +30,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "split_strategy": "per_user",
         "generic_shelves": ["to-read", "read", "owned", "books-i-own", "currently-reading"],
         "max_shelves_per_book": 20,
+        "genre_min_share": 0.05,
+        "genre_smoothing_votes": 10.0,
+        "genre_popularity_min_share": 0.15,
     },
     "signals": {
         "base": 1.0,
@@ -88,6 +91,12 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ValueError("split_strategy must be 'per_user' or 'temporal_reviews'")
     if int(config["data"]["min_user_positives"]) < 3:
         raise ValueError("min_user_positives must be at least 3")
+    if not 0.0 <= float(config["data"].get("genre_min_share", 0.05)) <= 1.0:
+        raise ValueError("genre_min_share must be in [0, 1]")
+    if float(config["data"].get("genre_smoothing_votes", 10.0)) < 0.0:
+        raise ValueError("genre_smoothing_votes must be non-negative")
+    if not 0.0 <= float(config["data"].get("genre_popularity_min_share", 0.15)) <= 1.0:
+        raise ValueError("genre_popularity_min_share must be in [0, 1]")
     weights = config.get("models", {}).get("hybrid", {})
     if weights:
         total = sum(

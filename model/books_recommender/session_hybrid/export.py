@@ -55,9 +55,15 @@ def build_aliases(meta: pd.DataFrame, books: pd.DataFrame) -> pd.DataFrame:
     return out.drop_duplicates("book_id").sort_values("book_id").astype(np.int64)
 
 
+def _genre_vec_columns(df: pd.DataFrame) -> list[str]:
+    cols = [c for c in df.columns if c.startswith("genre_w") and c[7:].isdigit()]
+    return sorted(cols, key=lambda c: int(c[7:]))
+
+
 def build_items(meta: pd.DataFrame, aliases: pd.DataFrame, web_ids: np.ndarray | None):
     """Item table. With ``web_ids`` the returned edition is one the web catalog can show."""
-    items = meta[["item_idx", "rep_book_id", *META_COLUMNS]].copy()
+    extra_genre_cols = _genre_vec_columns(meta)
+    items = meta[["item_idx", "rep_book_id", *META_COLUMNS, *extra_genre_cols]].copy()
     if web_ids is None:
         items["canonical_book_id"] = items["rep_book_id"]
         items["displayable"] = True

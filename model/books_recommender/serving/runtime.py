@@ -9,6 +9,7 @@ import numpy as np
 import pyarrow.dataset as ds
 from scipy import sparse
 
+from books_recommender.data.genres import compute_idf_weights
 from books_recommender.data.languages import (
     normalize_language_code,
     normalize_language_list,
@@ -188,9 +189,39 @@ class DemoRecommender:
                 dtype=np.float32,
             )
             del nr, nc, nv
-        self.item_genres: list[list[set[str]]] = [
-            [_terms(g) for g in row["genres"]] for row in self.items
-        ]
+        genre_doc_freqs: dict[str, int] = {}
+        raw_item_genre_Maps: list[dict[str, float]] = []
+        for row in self.items:
+            raw_gw = row.get("genre_weights")
+            gw_map = {
+                str(k).strip().lower(): float(v)
+                for k, v in (dict(raw_gw).items() if raw_gw else ())
+                if k and v is not None and float(v) > 0.0
+            }
+            raw_item_genre_Maps.append(gw_map)
+            seen_g = {str(g).strip().lower() for g in (row.get("genres") or []) if g} | set(gw_map)
+            for g in seen_g:
+                genre_doc_freqs[g] = genre_doc_freqs.get(g, 0) + 1
+
+        self.genre_idf = compute_idf_weights(genre_doc_freqs, max(len(self.items), 1))
+        self.item_genres: list[list[set[str]]] = []
+        self.item_genre_weights: list[list[float]] = []
+        for row, gw_map in zip(self.items, raw_item_genre_Maps):
+            tags: list[set[str]] = []
+            weights_list: list[float] = []
+            row_genres = list(row.get("genres") or [])
+            if gw_map and not row_genres:
+                row_genres = list(gw_map.keys())
+            for g in row_genres:
+                g_norm = str(g).strip().lower()
+                base_w = gw_map.get(g_norm, 1.0 if not gw_map else 0.0)
+                if base_w <= 0.0:
+                    continue
+                tags.append(_terms(g))
+                weights_list.append(base_w * self.genre_idf.get(g_norm, 1.0))
+            self.item_genres.append(tags)
+            self.item_genre_weights.append(weights_list)
+
         # Inverted index term -> item positions so the no-seed genre
         # path only touches matching items instead of scanning all items.
         self.genre_positions: dict[str, list[int]] = {}
@@ -430,7 +461,10 @@ class DemoRecommender:
                         if i in excluded or not language_allowed[i]:
                             continue
                         genre_scores[i] = sum(
-                            bool(wanted & tag) for wanted in desired for tag in self.item_genres[i]
+                            w
+                            for wanted in desired
+                            for tag, w in zip(self.item_genres[i], self.item_genre_weights[i])
+                            if wanted & tag
                         )
                     for p in _topk_indices(genre_scores, self.content_candidate_count):
                         if genre_scores[p] > 0:
@@ -465,8 +499,12 @@ class DemoRecommender:
         elif not seeds:
             desired = [_terms(g) for g in preferences.get("genres", [])]
             for i, p in enumerate(candidate_positions):
-                tags = self.item_genres[p]
-                content[i] = sum(bool(wanted & tag) for wanted in desired for tag in tags)
+                content[i] = sum(
+                    w
+                    for wanted in desired
+                    for tag, w in zip(self.item_genres[p], self.item_genre_weights[p])
+                    if wanted & tag
+                )
 
         options = self.manifest["hybrid"]
         content_norm = _normalize(content, content > 0)

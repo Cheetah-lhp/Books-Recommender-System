@@ -221,11 +221,57 @@ def _build_catalog(spark, paths: dict[str, Path], config: dict[str, Any]):
     else:
         raise TypeError(f"Unsupported genres schema: {genre_type.simpleString()}")
 
-    genre_names = (
-        exploded_genres.filter(F.col("votes").isNotNull())
+    genre_min_share = float(config["data"].get("genre_min_share", 0.05))
+    genre_smoothing_votes = float(config["data"].get("genre_smoothing_votes", 10.0))
+    edition_genre_window = Window.partitionBy("edition_id")
+    agg_genres = (
+        exploded_genres.filter(F.col("votes").isNotNull() & (F.col("votes") > 0))
+        .withColumn("genre", F.lower(F.trim(F.col("genre"))))
+        .filter(F.col("genre").isNotNull() & (F.col("genre") != ""))
         .join(book_map, "original_book_id", "inner")
-        .groupBy("edition_id")
-        .agg(F.sort_array(F.collect_set(F.lower("genre"))).alias("genres"))
+        .groupBy("edition_id", "genre")
+        .agg(F.sum(F.col("votes").cast("double")).alias("votes"))
+        .withColumn("total_votes", F.sum("votes").over(edition_genre_window))
+        .withColumn("max_votes", F.max("votes").over(edition_genre_window))
+        .filter(
+            ((F.col("votes") / F.col("total_votes")) >= F.lit(genre_min_share))
+            | (F.col("votes") >= F.col("max_votes"))
+        )
+        .withColumn("kept_votes", F.sum("votes").over(edition_genre_window))
+        .withColumn("share", (F.col("votes") / F.col("kept_votes")).cast("double"))
+        .withColumn(
+            "weight",
+            (
+                F.col("share")
+                * (F.col("total_votes") / (F.col("total_votes") + F.lit(genre_smoothing_votes)))
+            ).cast("double"),
+        )
+    )
+    genre_names = (
+        agg_genres.groupBy("edition_id")
+        .agg(
+            F.sort_array(
+                F.collect_list(
+                    F.struct(
+                        (-F.col("votes")).alias("neg_votes"),
+                        F.col("genre").alias("genre"),
+                        F.col("share").alias("share"),
+                        F.col("weight").alias("weight"),
+                    )
+                ),
+                asc=True,
+            ).alias("entries")
+        )
+        .select(
+            "edition_id",
+            F.transform("entries", lambda entry: entry["genre"]).alias("genres"),
+            F.map_from_entries(
+                F.transform("entries", lambda entry: F.struct(entry["genre"], entry["share"]))
+            ).alias("genre_shares"),
+            F.map_from_entries(
+                F.transform("entries", lambda entry: F.struct(entry["genre"], entry["weight"]))
+            ).alias("genre_weights"),
+        )
     )
 
     generic_shelves = [value.lower() for value in config["data"]["generic_shelves"]]
@@ -265,6 +311,7 @@ def _build_catalog(spark, paths: dict[str, Path], config: dict[str, Any]):
     canonical_shelves = shelf_names.withColumnRenamed("edition_id", "canonical_edition_id")
 
     empty_array = F.array().cast("array<string>")
+    empty_map = F.create_map().cast("map<string,double>")
     catalog = (
         canonical_metadata.join(canonical_authors, "canonical_edition_id", "left")
         .join(canonical_genres, "canonical_edition_id", "left")
@@ -278,6 +325,8 @@ def _build_catalog(spark, paths: dict[str, Path], config: dict[str, Any]):
             F.coalesce("description", F.lit("")).alias("description"),
             F.coalesce("authors", empty_array).alias("authors"),
             F.coalesce("genres", empty_array).alias("genres"),
+            F.coalesce("genre_shares", empty_map).alias("genre_shares"),
+            F.coalesce("genre_weights", empty_map).alias("genre_weights"),
             F.coalesce("shelves", empty_array).alias("shelves"),
             F.coalesce("language_code", F.lit("unknown")).alias("language_code"),
             F.expr("try_cast(publication_year as int)").alias("publication_year"),
