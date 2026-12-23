@@ -179,6 +179,26 @@ def check_existing_data(db_type, conn):
         return 0
 
 
+def _denoised_tags_by_book(df_genres, min_share: float = 0.05) -> dict:
+    """Filter positive genre votes, strip <5% crowd noise per book, and order by votes DESC."""
+    import pandas as pd
+
+    genre_col = "genre" if "genre" in df_genres.columns else "genres"
+    df = df_genres[["book_id", genre_col, "votes"]].rename(columns={genre_col: "genre"}).copy()
+    df["votes"] = pd.to_numeric(df["votes"], errors="coerce").fillna(0.0)
+    df = df[df["votes"] > 0].dropna(subset=["book_id", "genre"])
+    df["genre"] = df["genre"].astype(str).str.strip().str.lower()
+    df = df[df["genre"] != ""]
+    if df.empty:
+        return {}
+    df = df.groupby(["book_id", "genre"], as_index=False)["votes"].sum()
+    totals = df.groupby("book_id")["votes"].transform("sum")
+    maxes = df.groupby("book_id")["votes"].transform("max")
+    df = df[((df["votes"] / totals) >= float(min_share)) | (df["votes"] >= maxes)]
+    df = df.sort_values(["book_id", "votes", "genre"], ascending=[True, False, True])
+    return df.groupby("book_id")["genre"].apply(lambda items: list(items)[:10]).to_dict()
+
+
 def repair_genre_mappings(db_type, conn, sample_dir):
     """Repair the old exploded genre cross-product from read-only Parquet inputs.
 
@@ -219,12 +239,7 @@ def repair_genre_mappings(db_type, conn, sample_dir):
         genre_columns = pd.read_parquet(genres_path, engine="pyarrow").columns
         genre_column = "genre" if "genre" in genre_columns else "genres"
         df_genres = pd.read_parquet(genres_path, columns=["book_id", genre_column, "votes"])
-        df_genres = df_genres.rename(columns={genre_column: "genre"})
-        votes = pd.to_numeric(df_genres["votes"], errors="coerce").fillna(0)
-        df_genres = df_genres.loc[votes > 0, ["book_id", "genre"]].dropna()
-        df_genres["genre"] = df_genres["genre"].astype(str).str.strip().str.lower()
-        df_genres = df_genres[df_genres["genre"] != ""].drop_duplicates(["book_id", "genre"])
-        tags_by_book = df_genres.groupby("book_id")["genre"].apply(list).to_dict()
+        tags_by_book = _denoised_tags_by_book(df_genres)
 
         cur.execute("SELECT goodreads_id FROM books")
         book_ids = [int(row[0] if isinstance(row, tuple) else row["goodreads_id"]) for row in cur.fetchall()]
@@ -309,14 +324,9 @@ def import_samples():
         lambda names: ", ".join([str(n) for n in names if pd.notna(n)])
     ).to_dict()
 
-    # Lay the loai
+    # Lay the loai (da loc votes <= 0 va nhieu < 5%, sap xep theo votes giam dan)
     df_genres = pd.read_parquet(sample_dir / "genres")
-    if "genre" not in df_genres.columns and "genres" in df_genres.columns:
-        df_genres = df_genres.rename(columns={"genres": "genre"})
-    df_genres = df_genres[pd.to_numeric(df_genres["votes"], errors="coerce").fillna(0) > 0]
-    tags_by_book = df_genres.groupby("book_id")["genre"].apply(
-        lambda items: [str(g).strip().lower() for g in items if pd.notna(g) and str(g).strip()][:10]
-    ).to_dict()
+    tags_by_book = _denoised_tags_by_book(df_genres)
 
     # Sap xep tinh trending_rank
     df_books["ratings_count_num"] = pd.to_numeric(df_books["ratings_count"], errors="coerce").fillna(0).astype(int)

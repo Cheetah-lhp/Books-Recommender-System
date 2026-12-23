@@ -227,6 +227,54 @@ def test_model_serves_rrf_and_separate_session_endpoint(tmp_path):
     assert denied.value.status_code == 401
 
 
+def test_weighted_multigenre_sasrec_and_genre_sim_feature(tmp_path):
+    torch = pytest.importorskip("torch")
+    from books_recommender.session_hybrid.models import SASRec
+
+    # 3 items + padding row 0 across 4 genres; item 1 & 2 share [0.8, 0.6] L2-normed genre profile
+    g_table = torch.tensor(
+        [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.8, 0.6, 0.0, 0.0],
+            [0.8, 0.6, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    model = SASRec(3, 4, side_tables={"genre_weights": g_table}, **MODEL_CFG)
+    state = model.state_dict()
+    reloaded = SASRec(
+        3,
+        4,
+        side_tables={k[4:]: v for k, v in state.items() if k.startswith("tbl_")},
+        **MODEL_CFG,
+    )
+    reloaded.load_state_dict(state)
+    with torch.inference_mode():
+        mat = reloaded.item_matrix()
+        assert mat.shape == (4, MODEL_CFG["d"])
+
+    item_table = {
+        "author_idx": np.array([0, 1, 2, 3], dtype=np.int64),
+        "series_idx": np.zeros(4, dtype=np.int64),
+        "genre_idx": np.array([0, 1, 1, 3], dtype=np.int64),
+        "genre_vec": g_table.numpy(),
+        **{k: np.zeros(4, dtype=np.float32) for k in F.ITEM_FEATS},
+    }
+    pool = np.array([2, 3], dtype=np.int64)
+    covis = (np.empty(0, np.int64), np.empty(0, np.float32), np.empty(0, np.float32))
+    seq_scores = {n: np.zeros(2, dtype=np.float32) for n in F.SEQ_MODELS}
+    fm = F.feature_matrix(pool, covis, seq_scores, np.array([1]), 1, 0.5, item_table, last_n=5)
+    sim_col = fm[:, F.FEATS.index("genre_sim")]
+    assert sim_col[0] == pytest.approx(1.0, abs=1e-5)
+    assert sim_col[1] == pytest.approx(0.0, abs=1e-5)
+    # Legacy ranker feature list (without genre_sim) remains supported
+    legacy_fm = F.feature_matrix(
+        pool, covis, seq_scores, np.array([1]), 1, 0.5, item_table, last_n=5, feat_names=F.LEGACY_FEATS
+    )
+    assert legacy_fm.shape == (2, len(F.LEGACY_FEATS))
+
+
 def test_missing_session_bundle_returns_503(tmp_path):
     app = create_app(tmp_path, engine=FakeEngine(), resolver=FakeResolver())
     app.state.session = None

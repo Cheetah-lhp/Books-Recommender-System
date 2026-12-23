@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from datetime import date, datetime
+import math
 import re
 import threading
 import time
@@ -380,6 +381,83 @@ def _normalize_slug(text: str) -> str:
     return re.sub(r"[\s,_-]+", " ", (text or "").strip().lower()).strip()
 
 
+GENRE_MIN_SHARE = 0.05
+GENRE_CATEGORY_MIN_SHARE = 0.15
+GENRE_SMOOTHING_VOTES = 10.0
+BROAD_GENRE_LABELS = frozenset({"fiction", "non-fiction"})
+
+
+def _compute_genre_distribution(
+    entries: List[Tuple[int, str]],
+    *,
+    min_share: float = GENRE_MIN_SHARE,
+    smoothing_votes: float = GENRE_SMOOTHING_VOTES,
+) -> Tuple[List[str], Dict[str, float], Dict[str, float]]:
+    """Denoise positive genre votes by internal share and apply Bayesian confidence shrinkage."""
+    aggregated: Dict[str, float] = {}
+    canonical_label: Dict[str, str] = {}
+    for raw_votes, raw_name in entries:
+        if not raw_name:
+            continue
+        name = str(raw_name).strip()
+        key = name.lower()
+        if not key or raw_votes is None or int(raw_votes) <= 0:
+            continue
+        canonical_label.setdefault(key, name)
+        aggregated[key] = aggregated.get(key, 0.0) + float(raw_votes)
+
+    if not aggregated:
+        return [], {}, {}
+
+    total_votes = sum(aggregated.values())
+    max_vote = max(aggregated.values())
+    threshold = max(0.0, float(min_share))
+    kept = [
+        (key, vote)
+        for key, vote in aggregated.items()
+        if (vote / total_votes) >= threshold or vote >= max_vote
+    ]
+    kept.sort(key=lambda pair: (-pair[1], pair[0]))
+
+    kept_total = sum(vote for _, vote in kept)
+    m = max(0.0, float(smoothing_votes))
+    confidence = total_votes / (total_votes + m) if (total_votes + m) > 0.0 else 1.0
+
+    ordered_labels: List[str] = []
+    shares: Dict[str, float] = {}
+    weights: Dict[str, float] = {}
+    for key, vote in kept:
+        label = canonical_label[key]
+        share = vote / kept_total
+        ordered_labels.append(label)
+        shares[label] = round(share, 6)
+        weights[label] = round(share * confidence, 6)
+    return ordered_labels, shares, weights
+
+
+def _genre_idf_map(conn, db_type: str) -> Dict[str, float]:
+    """Compute smooth IDF weights per genre from cached category counts (zero extra DB scans)."""
+    try:
+        summary = get_categories_summary(conn, db_type, limit=50)
+    except Exception:
+        summary = []
+    if not summary:
+        return {}
+    max_df = max((int(r.get("count") or 0) for r in summary), default=1)
+    # Approximate document universe from the largest genre count (fiction ~55% of catalog).
+    n_docs = max(int(max_df * 1.8), max_df, 1)
+    idf: Dict[str, float] = {}
+    for row in summary:
+        cat = str(row.get("category") or "").strip()
+        if not cat:
+            continue
+        df = max(int(row.get("count") or 0), 0)
+        val = math.log((n_docs + 1.0) / (df + 1.0)) + 1.0
+        idf[cat] = val
+        idf[cat.lower()] = val
+    return idf
+
+
 def _match_genre_labels(terms: List[str], available_genres: List[str]) -> List[str]:
     """Anh xa slug/ten the loai tu frontend sang gia tri chinh xac trong bang genres."""
     matched: List[str] = []
@@ -535,15 +613,12 @@ def _hydrate_full_books(cur, db_type: str, rows: List[Any]) -> List[Dict[str, An
         b["authors"] = names
         b["author_name"] = ", ".join(names) if names else "Unknown Author"
 
-        g_entries = sorted(raw_genres.get(bid_int, []), key=lambda x: x[0], reverse=True)
-        pos_tags: List[str] = []
-        all_tags: List[str] = []
-        for v, g_str in g_entries:
-            if g_str not in all_tags:
-                all_tags.append(g_str)
-            if v > 0 and g_str not in pos_tags:
-                pos_tags.append(g_str)
-        b["tags"] = pos_tags or all_tags
+        ordered_tags, genre_shares, genre_weights = _compute_genre_distribution(
+            raw_genres.get(bid_int, [])
+        )
+        b["tags"] = ordered_tags
+        b["genre_shares"] = genre_shares
+        b["genre_weights"] = genre_weights
     return normalized
 
 
@@ -738,9 +813,13 @@ def _get_books_paginated_full(
             g_ph = ", ".join(["%s"] * len(matched_genres))
             where_clauses.append(
                 f"EXISTS (SELECT 1 FROM genres g WHERE g.book_id = b.book_id "
-                f"AND g.genres IN ({g_ph}) AND g.votes > 0)"
+                f"AND g.genres IN ({g_ph}) AND g.votes > 0 "
+                f"AND g.votes >= %s * COALESCE(("
+                f"SELECT SUM(g2.votes) FROM genres g2 "
+                f"WHERE g2.book_id = b.book_id AND g2.votes > 0), 0))"
             )
             params.extend(matched_genres)
+            params.append(GENRE_CATEGORY_MIN_SHARE)
 
         if min_rating is not None:
             where_clauses.append("b.average_rating >= %s")
@@ -833,6 +912,8 @@ def _get_books_paginated_full(
                     _GENRE_FILTER_COUNT_CACHE[g_cache_key] = (time.monotonic(), total)
         elif bayes_lang is not None:
             total = -1  # exact count would need the language filter over the whole catalog
+        elif category and not only_category and db_type == "mysql":
+            total = -1  # avoid correlated genre-share COUNT(*) over 1.3M rows on cloud MySQL
         elif lang_dense and db_type == "mysql" and not (q or category or min_rating is not None or format_clause):
             # COUNT(*) with LOWER(TRIM(language_code)) over 1.3M rows exceeds the read timeout;
             # derive the total from the fetched page (set after the SELECT) like free-text search.
@@ -1188,19 +1269,18 @@ def get_target_book_categories(conn, db_type: str, goodreads_id: int) -> List[st
     with _cursor(conn) as cur:
         if is_full:
             sql = _prepare_sql(
-                "SELECT genres FROM genres WHERE book_id = %s AND votes > 0 ORDER BY votes DESC",
+                "SELECT genres, votes FROM genres WHERE book_id = %s AND votes > 0 ORDER BY votes DESC",
                 db_type,
             )
             cur.execute(sql, [goodreads_id])
             rows = cur.fetchall()
-            if not rows:
-                sql_any = _prepare_sql(
-                    "SELECT genres FROM genres WHERE book_id = %s ORDER BY votes DESC",
-                    db_type,
-                )
-                cur.execute(sql_any, [goodreads_id])
-                rows = cur.fetchall()
-            return [str(_row_val(r, "genres", 0)) for r in rows if _row_val(r, "genres", 0)]
+            entries = [
+                (int(_row_val(r, "votes", 1) or 0), str(_row_val(r, "genres", 0)))
+                for r in rows
+                if _row_val(r, "genres", 0)
+            ]
+            ordered_tags, _, _ = _compute_genre_distribution(entries)
+            return ordered_tags
 
         sql = _prepare_sql("SELECT category FROM book_categories WHERE book_id = %s", db_type)
         cur.execute(sql, [goodreads_id])
@@ -1217,7 +1297,20 @@ def _collapse_similar_by_work(
     """Drop seed-work editions and keep one row per work title / author surname."""
     import re
 
-    from app.services.book_service import normalize_work_title
+    try:
+        from app.services.book_service import normalize_work_title
+    except ImportError:
+        _series_re = re.compile(
+            r"\(([^()]+?)(?:,\s*|\s+)(?:#|Book\s+|Vol\.?\s+|Part\s+)\d+(?:[.\-]\d+)?\s*\)",
+            re.IGNORECASE,
+        )
+
+        def normalize_work_title(title: Optional[str]) -> str:
+            if not title:
+                return ""
+            s = _series_re.sub("", str(title))
+            s = re.sub(r"\([^)]*\)", " ", s)
+            return "".join(ch for ch in s.casefold() if ch.isalnum())
 
     def _surnames(author_name: Any) -> set[str]:
         out: set[str] = set()
@@ -1349,11 +1442,17 @@ def _get_similar_books_full(
     available_genres = _get_distinct_genres(conn, db_type)
     exact_book_genres = set(_match_genre_labels(book_tag_terms, available_genres))
     exact_pref_genres = set(_match_genre_labels(preferred_tag_terms, available_genres))
-    all_target_genres = list(dict.fromkeys(_match_genre_labels(normalized_tags, available_genres)))
+    matched_targets = list(dict.fromkeys(_match_genre_labels(normalized_tags, available_genres)))
+    # Retrieve specific genres before broad umbrella genres ("fiction"/"non-fiction")
+    # so mega-bestsellers in "fiction" do not crowd out true sub-genre neighbors.
+    all_target_genres = [
+        g for g in matched_targets if g.strip().lower() not in BROAD_GENRE_LABELS
+    ] + [g for g in matched_targets if g.strip().lower() in BROAD_GENRE_LABELS]
 
     candidate_ids: List[int] = []
     seen_ids = {int(target_id)}
     same_author_ids: set = set()
+    target_genre_weights: Dict[str, float] = {}
 
     def _add_candidate(bid: Any) -> None:
         if bid is None:
@@ -1364,6 +1463,20 @@ def _get_similar_books_full(
             candidate_ids.append(bid_int)
 
     with _cursor(conn) as cur:
+        cur.execute(
+            _prepare_sql(
+                "SELECT genres, votes FROM genres WHERE book_id = %s AND votes > 0 ORDER BY votes DESC",
+                db_type,
+            ),
+            [target_id],
+        )
+        t_entries = [
+            (int(_row_val(r, "votes", 1) or 0), str(_row_val(r, "genres", 0)))
+            for r in cur.fetchall()
+            if _row_val(r, "genres", 0)
+        ]
+        _, _, target_genre_weights = _compute_genre_distribution(t_entries)
+
         # 1. Track same-author IDs for scoring, but only keep a small slice in the
         # candidate pool so edition/translation floods do not crowd out genre neighbors.
         cur.execute(
@@ -1392,15 +1505,22 @@ def _get_similar_books_full(
 
         # 2. Ung vien theo tung genre su dung idx_genres_genre_votes (genres, votes).
         # Over-fetch heavily: many top-voted rows are editions/translations of the
-        # same few works and get collapsed later.
+        # same few works and get collapsed later. Specific genres get full quota;
+        # broad umbrella genres get a smaller quota when specific genres exist.
         per_genre_cap = max(limit * 12, 120)
+        has_specific = any(g.strip().lower() not in BROAD_GENRE_LABELS for g in all_target_genres[:6])
         for gname in all_target_genres[:6]:
+            g_cap = (
+                max(limit * 4, 40)
+                if (has_specific and gname.strip().lower() in BROAD_GENRE_LABELS)
+                else per_genre_cap
+            )
             cur.execute(
                 _prepare_sql(
                     "SELECT book_id FROM genres WHERE genres = %s AND votes > 0 ORDER BY votes DESC LIMIT %s",
                     db_type,
                 ),
-                [gname, per_genre_cap],
+                [gname, g_cap],
             )
             for r in cur.fetchall():
                 _add_candidate(_row_val(r, "book_id", 0))
@@ -1429,14 +1549,51 @@ def _get_similar_books_full(
         )
         hydrated = _hydrate_full_books(cur, db_type, cur.fetchall())
 
-    def _score(book: Dict[str, Any]) -> Tuple[int, int, float, int]:
-        b_genres = set(book.get("tags") or [])
-        tag_score = 2 * len(b_genres & exact_book_genres) + len(b_genres & exact_pref_genres)
+    idf_map = _genre_idf_map(conn, db_type)
+    effective_target_weights = dict(target_genre_weights)
+    for g in exact_book_genres:
+        effective_target_weights.setdefault(g, 1.0 / max(len(exact_book_genres), 1))
+
+    target_idf_vec: Dict[str, float] = {}
+    t_norm_sq = 0.0
+    for g, w in effective_target_weights.items():
+        if w > 0:
+            val = float(w) * float(idf_map.get(g, 1.0))
+            target_idf_vec[g] = val
+            t_norm_sq += val * val
+    t_norm = math.sqrt(t_norm_sq) if t_norm_sq > 1e-12 else 0.0
+
+    def _score(book: Dict[str, Any]) -> Tuple[float, int, float, float, int]:
+        cand_weights: Dict[str, float] = dict(book.get("genre_weights") or {})
+        if not cand_weights:
+            b_tags = [str(t) for t in (book.get("tags") or []) if t]
+            cand_weights = {g: 1.0 / len(b_tags) for g in b_tags} if b_tags else {}
+
+        dot = 0.0
+        c_norm_sq = 0.0
+        pref_affinity = 0.0
+        for g, w in cand_weights.items():
+            if w <= 0:
+                continue
+            val = float(w) * float(idf_map.get(g, 1.0))
+            c_norm_sq += val * val
+            if g in target_idf_vec:
+                dot += target_idf_vec[g] * val
+            if g in exact_pref_genres:
+                pref_affinity += val
+
+        cosine_sim = (
+            dot / (t_norm * math.sqrt(c_norm_sq))
+            if (t_norm > 0.0 and c_norm_sq > 1e-12)
+            else 0.0
+        )
+        tag_score = round(2.0 * cosine_sim + 0.5 * pref_affinity, 4)
         # Prefer different authors so Similar is not all editions/translations.
         other_author = 0 if int(book["id"]) in same_author_ids else 1
         rating = float(book.get("rating") or 0)
         rc = int(book.get("ratings_count") or 0)
-        return (tag_score, other_author, rating, rc)
+        pop_genre_score = round(math.log1p(max(rc, 0)) * rating * max(cosine_sim, 0.05), 4)
+        return (tag_score, other_author, pop_genre_score, rating, rc)
 
     hydrated.sort(key=_score, reverse=True)
     return _collapse_similar_by_work(hydrated, target_title=target_title, limit=limit)

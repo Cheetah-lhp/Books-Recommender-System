@@ -41,6 +41,17 @@ def export_serving(spark, config: dict, run_dir: Path) -> Path:
         StringType(),
     )
     features = spark.read.parquet(str(features_path)).select("item_idx", "features")
+    if "genre_weights" in books.columns:
+        genre_weights_col = F.coalesce(
+            F.col("genre_weights"), F.create_map().cast("map<string,double>")
+        ).alias("genre_weights")
+    else:
+        genre_weights_col = F.map_from_entries(
+            F.transform(
+                F.coalesce(F.col("genres"), F.array().cast("array<string>")),
+                lambda g: F.struct(g, (1.0 / F.greatest(F.size("genres"), F.lit(1))).cast("double")),
+            )
+        ).alias("genre_weights")
     items = (
         books.join(features, "item_idx")
         .join(popularity, "item_idx", "left")
@@ -52,6 +63,7 @@ def export_serving(spark, config: dict, run_dir: Path) -> Path:
             "canonical_book_id",
             "title",
             "genres",
+            genre_weights_col,
             "language_code",
             "features",
             "popularity",

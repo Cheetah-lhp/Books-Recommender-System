@@ -516,15 +516,32 @@ def sections_from_ranked(
         sections.append({"key": "based-on-genres", "title": "Based on Your Favorite Genres", "books": ranked[:12]})
 
     for genre in signals.genres[:3]:
-        in_genre = [
-            r
-            for r in ranked
-            if any(
-                genre.lower() in str(v).lower()
-                for v in (r["book"].get("categories") or []) + (r["book"].get("tags") or [])
-            )
-        ]
-        if in_genre:
+        g_needle = genre.lower()
+        scored_in_genre: list[tuple[float, dict[str, Any]]] = []
+        for r in ranked:
+            book_obj = r["book"]
+            g_shares = book_obj.get("genre_shares") or {}
+            g_weights = book_obj.get("genre_weights") or {}
+            if g_shares:
+                matched_share = max(
+                    (float(s) for k, s in g_shares.items() if g_needle in str(k).lower()),
+                    default=0.0,
+                )
+                if matched_share < 0.15:
+                    continue
+                matched_weight = max(
+                    (float(w) for k, w in g_weights.items() if g_needle in str(k).lower()),
+                    default=matched_share,
+                )
+                scored_in_genre.append((float(r["score"]) * (0.5 + 0.5 * matched_weight), r))
+            elif any(
+                g_needle in str(v).lower()
+                for v in (book_obj.get("categories") or []) + (book_obj.get("tags") or [])
+            ):
+                scored_in_genre.append((float(r["score"]), r))
+        if scored_in_genre:
+            scored_in_genre.sort(key=lambda pair: pair[0], reverse=True)
+            in_genre = [r for _, r in scored_in_genre]
             sections.append(
                 {
                     "key": f"genre-{genre.lower().replace(' ', '-')}",

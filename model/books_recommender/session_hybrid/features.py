@@ -5,8 +5,12 @@ Item index 0 is padding. ``history`` is chronological (newest last) with one ent
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
-import scipy.sparse as sp
+
+if TYPE_CHECKING:
+    import scipy.sparse as sp
 
 SEQ_MODELS = ("sasrec", "sasrec_f", "bert4rec")
 ITEM_FEATS = (
@@ -27,8 +31,10 @@ FEATS = (
     + [c for n in SEQ_MODELS for c in (n, f"{n}_rank")]
     + ["hist_len", "last_gap_h"]
     + [name for name, _ in CONTEXT_ATTRS]
+    + ["genre_sim"]
     + list(ITEM_FEATS)
 )
+LEGACY_FEATS = [f for f in FEATS if f != "genre_sim"]
 
 
 def covis_scores(
@@ -90,6 +96,42 @@ def lookup(items: np.ndarray, values: np.ndarray, wanted: np.ndarray) -> np.ndar
     return out
 
 
+def genre_profile_similarity(
+    pool: np.ndarray,
+    context: np.ndarray,
+    item_table: dict[str, np.ndarray],
+    decay: float = 0.8,
+) -> np.ndarray:
+    """Cosine similarity between each candidate's genre vector and the decayed session genre profile."""
+    n = len(pool)
+    if n == 0 or len(context) == 0:
+        return np.zeros(n, np.float32)
+    w = np.power(float(decay), np.arange(len(context))[::-1]).astype(np.float32)
+    genre_vec = item_table.get("genre_vec")
+    if genre_vec is not None:
+        profile = w @ genre_vec[context]
+        norm = float(np.linalg.norm(profile))
+        if norm <= 1e-12:
+            return np.zeros(n, np.float32)
+        profile = (profile / norm).astype(np.float32)
+        return (genre_vec[pool] @ profile).astype(np.float32)
+
+    genre_idx = item_table["genre_idx"]
+    ctx_g = genre_idx[context]
+    valid = ctx_g > 0
+    if not valid.any():
+        return np.zeros(n, np.float32)
+    max_g = int(max(ctx_g.max(), genre_idx[pool].max() if n else 0))
+    hist = np.bincount(ctx_g[valid], weights=w[valid], minlength=max_g + 1).astype(np.float32)
+    hist[0] = 0.0
+    norm = float(np.linalg.norm(hist))
+    if norm <= 1e-12:
+        return np.zeros(n, np.float32)
+    hist /= norm
+    cand_g = genre_idx[pool]
+    return np.where(cand_g > 0, hist[np.clip(cand_g, 0, max_g)], 0.0).astype(np.float32)
+
+
 def feature_matrix(
     pool: np.ndarray,
     covis: tuple[np.ndarray, np.ndarray, np.ndarray],
@@ -99,8 +141,10 @@ def feature_matrix(
     last_gap_h: float,
     item_table: dict[str, np.ndarray],
     last_n: int,
+    decay: float = 0.8,
+    feat_names: list[str] | tuple[str, ...] = FEATS,
 ) -> np.ndarray:
-    """``(len(pool), len(FEATS))`` float32 matrix; ``pool`` must be sorted ascending, unique."""
+    """``(len(pool), len(feat_names))`` float32 matrix; ``pool`` must be sorted ascending, unique."""
     c_items, c_scores, c_links = covis
     n = len(pool)
     columns: dict[str, np.ndarray] = {}
@@ -120,9 +164,11 @@ def feature_matrix(
         candidate = table[pool]
         same = (candidate[:, None] == table[context][None, :]).sum(1)
         columns[feat] = np.where(candidate > 0, same, 0)
+    if "genre_sim" in feat_names:
+        columns["genre_sim"] = genre_profile_similarity(pool, context, item_table, decay)
     for feat in ITEM_FEATS:
         columns[feat] = item_table[feat][pool]
-    return np.stack([np.asarray(columns[f], np.float32) for f in FEATS], axis=1)
+    return np.stack([np.asarray(columns[f], np.float32) for f in feat_names], axis=1)
 
 
 def bucket_beta(hist_len: int, edges: list[int], betas: list[float], default: float) -> float:

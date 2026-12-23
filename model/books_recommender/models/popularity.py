@@ -26,9 +26,42 @@ def train_popularity(spark, config: dict[str, Any], run_dir: Path) -> None:
     global_scores = all_scores.orderBy(F.desc("score"), F.asc("item_idx")).limit(top_n)
     global_scores.write.mode("overwrite").parquet(str(destination / "global"))
 
+    min_share = float(config.get("data", {}).get("genre_popularity_min_share", 0.15))
+    if "genre_shares" in books.columns and "genre_weights" in books.columns:
+        paired = books.select(
+            "item_idx",
+            F.explode(
+                F.arrays_zip(F.map_entries("genre_shares"), F.map_entries("genre_weights"))
+            ).alias("pair"),
+        ).select(
+            "item_idx",
+            F.col("pair.0.key").alias("genre"),
+            F.col("pair.0.value").cast("double").alias("genre_share"),
+            F.col("pair.1.value").cast("double").alias("genre_weight"),
+        )
+        fallback = (
+            books.filter((F.col("genre_shares").isNull()) | (F.size("genre_shares") == 0))
+            .select("item_idx", F.explode_outer("genres").alias("genre"))
+            .filter(F.col("genre").isNotNull())
+            .withColumn("genre_share", F.lit(1.0))
+            .withColumn("genre_weight", F.lit(1.0))
+        )
+        book_genres = paired.filter(F.col("genre_share") >= F.lit(min_share)).unionByName(fallback)
+    else:
+        book_genres = (
+            books.select("item_idx", F.explode_outer("genres").alias("genre"))
+            .filter(F.col("genre").isNotNull())
+            .withColumn("genre_share", F.lit(1.0))
+            .withColumn("genre_weight", F.lit(1.0))
+        )
+
     genre_scores = (
-        books.select("item_idx", F.explode_outer("genres").alias("genre"))
-        .join(all_scores.select("item_idx", "score", "positive_count"), "item_idx", "inner")
+        book_genres.join(
+            all_scores.select("item_idx", F.col("score").alias("pop_score"), "positive_count"),
+            "item_idx",
+            "inner",
+        )
+        .withColumn("score", F.col("pop_score") * F.col("genre_weight"))
         .withColumn(
             "rank",
             F.row_number().over(

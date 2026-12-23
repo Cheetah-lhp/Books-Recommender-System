@@ -22,6 +22,25 @@ def _weighted_text(books, weights: dict[str, float]):
     title = F.array(F.coalesce(F.col("title"), F.lit("")))
     description = F.array(F.coalesce(F.col("description"), F.lit("")))
     genres = F.transform("genres", lambda value: F.concat(F.lit("genre_"), normalize(value)))
+    if "genre_weights" in books.columns:
+        max_genre_repeats = float(max(2, repeats["genres"] * 2))
+        weighted_genres = F.flatten(
+            F.transform(
+                F.map_entries("genre_weights"),
+                lambda entry: F.array_repeat(
+                    F.concat(F.lit("genre_"), normalize(entry["key"])),
+                    F.greatest(
+                        F.lit(1),
+                        F.rint(F.lit(max_genre_repeats) * entry["value"]).cast("int"),
+                    ),
+                ),
+            )
+        )
+        genre_tokens = F.when(F.size("genre_weights") > 0, weighted_genres).otherwise(
+            _repeat_tokens(genres, repeats["genres"])
+        )
+    else:
+        genre_tokens = _repeat_tokens(genres, repeats["genres"])
     authors = F.transform("authors", lambda value: F.concat(F.lit("author_"), normalize(value)))
     shelves = F.transform("shelves", lambda value: F.concat(F.lit("shelf_"), normalize(value)))
     decade = F.when(
@@ -35,7 +54,7 @@ def _weighted_text(books, weights: dict[str, float]):
     tokens = F.concat(
         _repeat_tokens(title, repeats["title"]),
         _repeat_tokens(description, repeats["description"]),
-        _repeat_tokens(genres, repeats["genres"]),
+        genre_tokens,
         _repeat_tokens(authors, repeats["authors"]),
         _repeat_tokens(shelves, repeats["shelves"]),
         _repeat_tokens(language_decade, repeats["language_decade"]),
@@ -49,21 +68,54 @@ def _item_tags(books):
     def normalize(value):
         return F.regexp_replace(F.lower(value), r"[^\p{L}\p{N}]+", "_")
 
+    if "genre_weights" in books.columns:
+        weighted_genre_tags = (
+            books.filter(F.size("genre_weights") > 0)
+            .select("item_idx", F.explode("genre_weights").alias("value", "tag_weight"))
+            .select(
+                "item_idx",
+                F.concat(F.lit("genre:"), normalize("value")).alias("tag"),
+                F.col("tag_weight").cast("double").alias("tag_weight"),
+            )
+        )
+        fallback_genre_tags = (
+            books.filter((F.col("genre_weights").isNull()) | (F.size("genre_weights") == 0))
+            .select("item_idx", F.explode_outer("genres").alias("value"))
+            .select(
+                "item_idx",
+                F.concat(F.lit("genre:"), normalize("value")).alias("tag"),
+                F.lit(1.0).cast("double").alias("tag_weight"),
+            )
+        )
+        genre_tags = weighted_genre_tags.unionByName(fallback_genre_tags)
+    else:
+        genre_tags = (
+            books.select("item_idx", F.explode_outer("genres").alias("value"))
+            .select(
+                "item_idx",
+                F.concat(F.lit("genre:"), normalize("value")).alias("tag"),
+                F.lit(1.0).cast("double").alias("tag_weight"),
+            )
+        )
+
     return (
-        books.select("item_idx", F.explode_outer("genres").alias("value"))
-        .select("item_idx", F.concat(F.lit("genre:"), normalize("value")).alias("tag"))
-        .unionByName(
+        genre_tags.unionByName(
             books.select("item_idx", F.explode_outer("authors").alias("value")).select(
-                "item_idx", F.concat(F.lit("author:"), normalize("value")).alias("tag")
+                "item_idx",
+                F.concat(F.lit("author:"), normalize("value")).alias("tag"),
+                F.lit(1.0).cast("double").alias("tag_weight"),
             )
         )
         .unionByName(
             books.select("item_idx", F.explode_outer("shelves").alias("value")).select(
-                "item_idx", F.concat(F.lit("shelf:"), normalize("value")).alias("tag")
+                "item_idx",
+                F.concat(F.lit("shelf:"), normalize("value")).alias("tag"),
+                F.lit(1.0).cast("double").alias("tag_weight"),
             )
         )
         .filter(F.col("tag").isNotNull())
-        .dropDuplicates()
+        .groupBy("item_idx", "tag")
+        .agg(F.max("tag_weight").alias("tag_weight"))
     )
 
 
@@ -99,8 +151,14 @@ def train_content(spark, config: dict[str, Any], run_dir: Path) -> None:
     tags.write.mode("overwrite").parquet(str(run_dir / "models" / "content" / "item_tags"))
     train = spark.read.parquet(str(processed / "interactions")).filter(F.col("split") == "train")
     support = train.groupBy("item_idx").agg(F.count(F.lit(1)).alias("support"))
+    weighted_support = (
+        F.coalesce(F.col("support"), F.lit(0)).cast("double")
+        * F.coalesce(F.col("tag_weight"), F.lit(1.0))
+    )
     tag_window = Window.partitionBy("tag").orderBy(
-        F.desc(F.coalesce(F.col("support"), F.lit(0))), F.asc("item_idx")
+        F.desc(weighted_support),
+        F.desc(F.coalesce(F.col("tag_weight"), F.lit(1.0))),
+        F.asc("item_idx"),
     )
     tag_index = (
         tags.join(support, "item_idx", "left")

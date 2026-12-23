@@ -31,9 +31,14 @@ class SASRec(nn.Module):
         self.item_emb = nn.Embedding(n_items + 1, d, padding_idx=0)
         self.pos_emb = nn.Embedding(maxlen + 1, d, padding_idx=0)
         self.side_names = []
-        for name, table in (side_tables or {}).items():  # LongTensor (n_items+1,), values 0..card
+        for name, table in (side_tables or {}).items():
             self.register_buffer(f"tbl_{name}", table)
-            setattr(self, f"emb_{name}", nn.Embedding(int(table.max()) + 1, d, padding_idx=0))
+            if table.is_floating_point() and table.dim() == 2:
+                # Multi-label weighted distribution: FloatTensor (n_items+1, n_classes), row 0 = zeros
+                setattr(self, f"emb_{name}", nn.Linear(table.size(1), d, bias=False))
+            else:
+                # Discrete ID lookup: LongTensor (n_items+1,), values 0..card
+                setattr(self, f"emb_{name}", nn.Embedding(int(table.max()) + 1, d, padding_idx=0))
             self.side_names.append(name)
         self.drop = nn.Dropout(dropout)
         self.attn_ln = nn.ModuleList([nn.LayerNorm(d, eps=1e-8) for _ in range(n_layers)])
